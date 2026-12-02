@@ -279,3 +279,58 @@ def test_discovery_endpoints_do_not_require_or_trigger_persistence(
     assert response.status_code == 200
     assert response.json()["saved"] is False
     assert response.json()["publishing_enabled"] is False
+
+def test_saved_discoveries_endpoint_requires_admin_token(
+    discovery_client,
+    monkeypatch,
+):
+    monkeypatch.delenv("SOURCE_ADMIN_TOKEN", raising=False)
+    response = discovery_client.get("/admin/discoveries")
+    assert response.status_code == 503
+
+
+def test_saved_discoveries_endpoint_filters_and_returns_raw_results(
+    discovery_client,
+    discovery_admin_headers,
+    monkeypatch,
+):
+    sample = [{
+        "id": 17,
+        "municipality_code": "4300034",
+        "municipality_name": "Aceguá",
+        "state": "RS",
+        "category": "social:facebook",
+        "query": 'site:facebook.com "vagas" "Aceguá" RS',
+        "normalized_url": "https://www.facebook.com/groups/vagas/posts/123",
+        "result": {
+            "title": "Vaga em Aceguá",
+            "url": "https://www.facebook.com/groups/vagas/posts/123",
+            "snippet": "Publicação pública indexada",
+        },
+    }]
+    captured = {}
+
+    def fake_list_discoveries(**kwargs):
+        captured.update(kwargs)
+        return sample
+
+    monkeypatch.setattr(main, "list_discovery_results", fake_list_discoveries)
+
+    response = discovery_client.get(
+        "/admin/discoveries?municipality_code=4300034&state=rs"
+        "&category=social%3Afacebook&limit=25",
+        headers=discovery_admin_headers,
+    )
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["total"] == 1
+    assert data["results"][0]["category"] == "social:facebook"
+    assert data["publishing_enabled"] is False
+    assert captured == {
+        "municipality_code": "4300034",
+        "state": "rs",
+        "category": "social:facebook",
+        "limit": 25,
+    }
+
