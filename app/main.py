@@ -740,4 +740,173 @@ def register_municipality_batch_endpoint(
         ) from exc
 
     except Exception:
- 
+        logger.exception("Erro ao registrar lote municipal")
+
+        raise HTTPException(
+            status_code=500,
+            detail="Não foi possível registrar o lote municipal.",
+        )
+
+
+@app.post("/api/sources", status_code=201)
+def create_source(
+    source: SourceCreate,
+    x_admin_token: str | None = Header(
+        default=None,
+        alias="X-Admin-Token",
+    ),
+):
+    require_source_admin(x_admin_token)
+
+    if source.enabled:
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Uma nova fonte deve ser cadastrada desativada. "
+                "A ativação depende de um processo interno de verificação."
+            ),
+        )
+
+    try:
+        return save_source(source)
+
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=str(exc),
+        ) from exc
+
+    except Exception:
+        logger.exception("Erro ao cadastrar fonte")
+
+        raise HTTPException(
+            status_code=500,
+            detail="Não foi possível cadastrar a fonte.",
+        )
+
+
+@app.get("/api/sources")
+def get_sources(
+    enabled_only: bool = False,
+    limit: int = Query(default=100, ge=1, le=500),
+    x_admin_token: str | None = Header(
+        default=None,
+        alias="X-Admin-Token",
+    ),
+):
+    require_source_admin(x_admin_token)
+
+    try:
+        return list_sources(
+            enabled_only=enabled_only,
+            limit=limit,
+        )
+
+    except Exception:
+        logger.exception("Erro ao consultar fontes")
+
+        raise HTTPException(
+            status_code=500,
+            detail="Não foi possível consultar as fontes.",
+        )
+
+
+@app.get("/api/sources/{source_id}")
+def get_source(
+    source_id: str,
+    x_admin_token: str | None = Header(
+        default=None,
+        alias="X-Admin-Token",
+    ),
+):
+    require_source_admin(x_admin_token)
+
+    try:
+        source = get_source_record(source_id)
+
+        if not source:
+            raise HTTPException(
+                status_code=404,
+                detail="Fonte não encontrada.",
+            )
+
+        return source
+
+    except HTTPException:
+        raise
+
+    except Exception:
+        logger.exception("Erro ao consultar fonte")
+
+        raise HTTPException(
+            status_code=500,
+            detail="Não foi possível consultar a fonte.",
+        )
+
+
+@app.patch("/api/sources/{source_id}")
+def change_source_status(
+    source_id: str,
+    update: SourceStatusUpdate,
+    x_admin_token: str | None = Header(
+        default=None,
+        alias="X-Admin-Token",
+    ),
+):
+    require_source_admin(x_admin_token)
+
+    try:
+        if update.enabled:
+            source = get_source_record(source_id)
+
+            if not source:
+                raise HTTPException(
+                    status_code=404,
+                    detail="Fonte não encontrada.",
+                )
+
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "A ativação direta de fontes está bloqueada. "
+                    "É necessária uma verificação interna antes da ativação."
+                ),
+            )
+
+        source = update_source_status(
+            source_id,
+            update.enabled,
+        )
+
+        if not source:
+            raise HTTPException(
+                status_code=404,
+                detail="Fonte não encontrada.",
+            )
+
+        return source
+
+    except HTTPException:
+        raise
+
+    except Exception:
+        logger.exception("Erro ao atualizar fonte")
+
+        raise HTTPException(
+            status_code=500,
+            detail="Não foi possível atualizar a fonte.",
+        )
+
+
+@app.get("/")
+def root():
+    return {
+        "name": "Busca Vagas — Robô 2",
+        "stage": "estrutura de triagem",
+        "message": (
+            "Pesquisa nacional e publicação externa "
+            "ainda desativadas."
+        ),
+        "publishing_enabled": False,
+    }
+    
