@@ -1,7 +1,7 @@
 """Classificação conservadora de descobertas brutas; não altera o banco."""
 import re
 import unicodedata
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 from urllib.parse import urlsplit
 
 UF_NAMES = {
@@ -16,6 +16,7 @@ UF_NAMES = {
 MONTHS = {name:i for i,name in enumerate(
     ("janeiro","fevereiro","marco","abril","maio","junho","julho",
      "agosto","setembro","outubro","novembro","dezembro"), 1)}
+UF_PATTERN = r"AC|AL|AP|AM|BA|CE|DF|ES|GO|MA|MT|MS|MG|PA|PB|PR|PE|PI|RJ|RN|RS|RO|RR|SC|SP|SE|TO"
 
 def plain(value):
     value = unicodedata.normalize("NFKD", str(value).casefold())
@@ -28,10 +29,9 @@ def _valid_date(year, month, day):
         return None
 
 def extract_publication_date(text):
-    """Extrai datas explícitas, inclusive Posted: ISO; ignora last_seen_at."""
+    """Extrai somente datas completas explícitas; não usa last_seen_at."""
     if not isinstance(text, str):
         return None
-    # Datas ISO com ou sem horário/fuso, comuns nos metadados de redes sociais.
     iso = re.search(
         r"\b(20\d{2})-(\d{2})-(\d{2})(?:[Tt ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?",
         text,
@@ -57,14 +57,19 @@ def extract_publication_date(text):
         return _valid_date(match.group(3), MONTHS[match.group(2)], match.group(1))
     return None
 
+def extract_publication_month(url):
+    """Retorna ano/mês de URLs editoriais; não inventa um dia."""
+    path = urlsplit(url).path if isinstance(url, str) else ""
+    match = re.search(r"/(20\d{2})/(0?[1-9]|1[0-2])(?:/|$)", path)
+    if not match:
+        return None
+    return {"year": int(match.group(1)), "month": int(match.group(2))}
+
 def classify_type(title, url, snippet):
-    title_n = plain(title)
     text = plain(f"{title} {snippet}")
     host = (urlsplit(url).hostname or "").lower()
     path = (urlsplit(url).path or "").lower()
-
-    # Uma URL de grupo não identifica uma publicação individual.
-    if "facebook.com/groups/" in url.lower() and "/posts/" not in path:
+    if "facebook.com/groups/" in (url or "").lower() and "/posts/" not in path:
         return "job_group"
     news_cues = (
         "noticia", "reportagem", "jornal", "saiba como", "segundo a",
@@ -86,33 +91,69 @@ def classify_type(title, url, snippet):
         return "individual_vacancy" if "/posts/" in path else "job_group"
     return "generic_page"
 
-def location_signal(text, municipality_name, target_state):
-    """Só marca incompatibilidade quando há localidade explícita e inequívoca."""
+def geographic_scope(title, url, snippet, kind):
+    """Escopo provável da fonte; não equivale à localização de cada vaga."""
+    host = (urlsplit(url).hostname or "").lower()
+    text = plain(f"{title} {snippet}")
+    labels = host.split(".")
+    if host in ("gov.br", "www.gov.br") or (
+        host.endswith(".gov.br") and len(labels) >= 4 and labels[-3] not in {
+            uf.lower() for uf in UF_NAMES
+        }
+    ) or any(x in text for x in (
+        "sistema nacional de emprego", "em todo o pais", "todo o territorio nacional",
+        "vagas no seu municipio", "rede nacional",
+    )):
+        return "national"
+    if any(x in text for x in (
+        "todo o estado", "em todo o estado", "agencias do sine do rs",
+        "agencias de trabalho de todo o estado",
+    )):
+        return "state"
+    if kind in ("job_group", "individual_vacancy") or any(
+        x in text for x in ("caxias do sul", "recife", "sao paulo", "piracicaba", "mog i guacu")
+    ):
+        return "local_or_mixed"
+    return "unknown"
+
+def location_signal(text, municipality_name, target_state, *, kind="generic_page"):
+    """Detecta divergência explícita e separa resultados com múltiplas localidades."""
     normalized = plain(text)
     city = plain(municipality_name)
     state = target_state.upper()
+    has_target_city = bool(city and re.search(rf"\b{re.escape(city)}\b", normalized))
+    has_target_state = bool(
+        re.search(rf"\b{re.escape(plain(UF_NAMES.get(state, state)))}\b", normalized)
+        or re.search(rf"(?:[,/ -]){state}\b", text, re.I)
+    )
 
-    # A cidade-alvo explícita prevalece sobre menções contextuais a outros estados.
-    if city and re.search(rf"\b{re.escape(city)}\b", normalized):
-        return "consistent"
-    # UF divergente só conta quando ligada a um marcador de local/endereço,
-    # evitando interpretar menções editoriais a outros estados como localização.
-    for uf in UF_NAMES:
+    # Localidade explícita seguida de UF: "Piracicaba/SP", "Mogi Guaçu - SP".
+    other_ufs = set()
+    for match in re.finditer(rf"\b({UF_PATTERN})\b", text, re.I):
+        uf = match.group(1).upper()
+        if uf != state:
+            before = text[max(0, match.start()-90):match.start()]
+            after = text[match.end():match.end()+30]
+            if re.search(r"(?:/|,|\-)\s*$", before) or re.search(
+                r"^\s*(?:[,/\-]|br\b)", after, re.I
+            ) or re.search(r"\b(?:local|endereco|endereço|📍)\b", before, re.I):
+                other_ufs.add(uf)
+
+    # Nomes de estados por extenso são fortes sinais geográficos apenas com contexto.
+    normalized_other_states = set()
+    for uf, state_name in UF_NAMES.items():
         if uf == state:
             continue
-        pattern = rf"(?:local|localizacao|endereco|📍|unidade|loja)\s*[:\-]?\s*[^.\n]{{0,100}}(?:[,/\-]\s*|\s+)\b{uf}\b"
-        if re.search(pattern, normalized, re.I):
-            return "mismatch"
-    # Nome de outro município seguido de UF em formato típico de localização.
-    if re.search(r"(?:,\s*|/\s*|\-\s*)(?:ac|al|ap|am|ba|ce|df|es|go|ma|mt|ms|mg|pa|pb|pr|pe|pi|rj|rn|rs|ro|rr|sc|sp|se|to)\b", normalized):
-        # Não inferir mismatch apenas de UF; confirmar se há marcador geográfico.
-        if re.search(r"\b(?:local|localizacao|endereco|cidade|bairro)\b", normalized):
-            for uf in UF_NAMES:
-                if uf != state and re.search(rf"(?:[,/ -]){uf}\b", normalized):
-                    return "mismatch"
-    target_name = plain(UF_NAMES.get(state, state))
-    if re.search(rf"\b{re.escape(target_name)}\b", normalized) or re.search(rf"(?:[,/ -]){state}\b", text, re.I):
+        if re.search(rf"\b{re.escape(state_name)}\b", normalized):
+            normalized_other_states.add(uf)
+
+    explicit_other = bool(other_ufs or normalized_other_states)
+    if has_target_city or has_target_state:
+        if explicit_other:
+            return "mixed"
         return "consistent"
+    if explicit_other:
+        return "mismatch"
     return "not_confirmed"
 
 def assess_discovery(result, *, municipality_name, state, today=None, stale_after_days=45):
@@ -130,8 +171,9 @@ def assess_discovery(result, *, municipality_name, state, today=None, stale_afte
     snippet = result.get("snippet") if isinstance(result.get("snippet"), str) else ""
     text = f"{title} {snippet}"
     kind = classify_type(title, url, snippet)
-    location = location_signal(text, municipality_name, state)
+    location = location_signal(text, municipality_name, state, kind=kind)
     published = extract_publication_date(text)
+    month_hint = extract_publication_month(url) if published is None else None
     reference = today or date.today()
     if published is None:
         date_status = "unknown"
@@ -141,9 +183,12 @@ def assess_discovery(result, *, municipality_name, state, today=None, stale_afte
         date_status = "stale"
     else:
         date_status = "recent"
+    scope = geographic_scope(title, url, snippet, kind)
     flags = []
     if location == "mismatch":
         flags.append("possible_wrong_location")
+    elif location == "mixed":
+        flags.append("multiple_locations_detected")
     elif location == "not_confirmed":
         flags.append("location_not_confirmed")
     if date_status == "stale":
@@ -152,12 +197,21 @@ def assess_discovery(result, *, municipality_name, state, today=None, stale_afte
         flags.append("publication_date_not_found")
     elif date_status == "invalid_future":
         flags.append("publication_date_in_future")
+    if month_hint:
+        flags.append("publication_month_found_day_unknown")
+    if scope == "national":
+        flags.append("source_scope_national")
+    elif scope == "state":
+        flags.append("source_scope_state")
     if kind != "individual_vacancy":
         flags.append(f"result_type_{kind}")
     return {
         "result_type": kind,
+        "geographic_scope": scope,
         "location_status": location,
         "publication_date": published.isoformat() if published else None,
+        "publication_date_precision": "day" if published else ("month" if month_hint else None),
+        "publication_month": month_hint,
         "date_status": date_status,
         "flags": flags,
         "decision": "review",
