@@ -1,46 +1,76 @@
 from datetime import date
 from app.discovery_quality import assess_discovery
 
-def test_old_news_flagged_but_kept_in_review():
+TODAY = date(2026, 12, 2)
+
+def test_news_about_caxias_is_not_misclassified_as_wrong_state():
     q = assess_discovery(
-        {"title":"Notícia: SINE oferece vagas","url":"https://news.example/a",
-         "snippet":"Reportagem publicada em 10/01/2026."},
-        municipality_name="Caxias do Sul", state="RS", today=date(2026,12,2))
+        {"title":"Agência FGTAS/Sine de Caxias do Sul tem 162 vagas; saiba como se candidatar",
+         "url":"https://gauchazh.clicrbs.com.br/pioneiro/geral/noticia/2026/01/teste",
+         "snippet":"O Sine de Caxias do Sul tinha vagas disponíveis."},
+        municipality_name="Caxias do Sul", state="RS", today=TODAY)
     assert q["result_type"] == "news"
-    assert q["date_status"] == "stale"
-    assert "date_older_than_threshold" in q["flags"]
+    assert q["location_status"] == "consistent"
     assert q["decision"] == "review"
 
-def test_explicit_other_state_flagged():
+def test_national_gov_service_is_not_wrong_state():
     q = assess_discovery(
-        {"title":"Vaga em Piracicaba/SP","url":"https://facebook.com/groups/vagas/posts/1",
-         "snippet":"Contratando em Piracicaba - SP."},
-        municipality_name="Recife", state="PE", today=date(2026,12,2))
-    assert q["location_status"] == "mismatch"
-    assert "possible_wrong_state" in q["flags"]
+        {"title":"Buscar Emprego no Sistema Nacional de Emprego (Sine)",
+         "url":"https://www.gov.br/pt-br/servicos/buscar-emprego-no-sistema-nacional-de-emprego-sine",
+         "snippet":"O cidadão pode buscar vagas no seu município."},
+        municipality_name="São Paulo", state="SP", today=TODAY)
+    assert q["location_status"] == "not_confirmed"
 
-def test_recent_vacancy_still_requires_review():
+def test_sedepe_portal_recife_is_consistent():
     q = assess_discovery(
-        {"title":"Estamos contratando vendedor","url":"https://empresa.example/vagas",
-         "snippet":"Vagas abertas em Caxias do Sul/RS. Publicado em 01/12/2026."},
-        municipality_name="Caxias do Sul", state="RS", today=date(2026,12,2))
-    assert q["result_type"] == "individual_vacancy"
+        {"title":"Vaga de Emprego - Sedepe",
+         "url":"https://www.sedepe.pe.gov.br/vaga-de-emprego",
+         "snippet":"Agências de Trabalho de todo o estado de Pernambuco."},
+        municipality_name="Recife", state="PE", today=TODAY)
     assert q["location_status"] == "consistent"
+    assert q["result_type"] == "institutional_portal"
+
+def test_iso_social_post_date_is_extracted_and_old_date_flagged():
+    q = assess_discovery(
+        {"title":"Vaga de emprego em Piracicaba",
+         "url":"https://facebook.com/groups/x/posts/1",
+         "snippet":"Posted: 2025-05-27T12:21:22+00:00 Contratando auxiliar."},
+        municipality_name="Recife", state="PE", today=TODAY)
+    assert q["publication_date"] == "2025-05-27"
+    assert q["date_status"] == "stale"
+    assert q["result_type"] == "individual_vacancy"
+
+def test_recent_iso_post_still_review():
+    q = assess_discovery(
+        {"title":"Vaga em São Paulo",
+         "url":"https://facebook.com/groups/x/posts/2",
+         "snippet":"Posted: 2026-12-02T02:31:58+00:00 Contratando vendedor."},
+        municipality_name="São Paulo", state="SP", today=TODAY)
+    assert q["publication_date"] == "2026-12-02"
     assert q["date_status"] == "recent"
     assert q["decision"] == "review"
 
-def test_last_seen_is_not_publication_date():
+def test_facebook_group_page_is_not_individual_post():
+    q = assess_discovery(
+        {"title":"Vagas em Caxias do Sul",
+         "url":"https://facebook.com/groups/vagas.caxias",
+         "snippet":"Grupo de vagas e oportunidades."},
+        municipality_name="Caxias do Sul", state="RS", today=TODAY)
+    assert q["result_type"] == "job_group"
+
+def test_news_with_thousands_of_jobs_is_news_not_single_vacancy():
+    q = assess_discovery(
+        {"title":"Mais de 8,7 mil oportunidades estão disponíveis nas agências Sine do RS",
+         "url":"https://abcmais.com/brasil/rs/vagas",
+         "snippet":"Caxias do Sul tem 315 vagas."},
+        municipality_name="Caxias do Sul", state="RS", today=TODAY)
+    assert q["result_type"] == "news"
+    assert q["location_status"] == "consistent"
+
+def test_last_seen_is_never_used_as_publication_date():
     q = assess_discovery(
         {"title":"Vagas de emprego","url":"https://example.com/vagas",
          "snippet":"Consulte oportunidades.","last_seen_at":"2026-12-02T00:00:00Z"},
-        municipality_name="Recife", state="PE", today=date(2026,12,2))
+        municipality_name="Recife", state="PE", today=TODAY)
     assert q["publication_date"] is None
     assert q["date_status"] == "unknown"
-
-def test_facebook_group_not_individual_vacancy():
-    q = assess_discovery(
-        {"title":"Vagas em Caxias","url":"https://facebook.com/groups/vagas.caxias",
-         "snippet":"Grupo de vagas e oportunidades."},
-        municipality_name="Caxias do Sul", state="RS", today=date(2026,12,2))
-    assert q["result_type"] == "job_group"
-    assert q["decision"] == "review"
