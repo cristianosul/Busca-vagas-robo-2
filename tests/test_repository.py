@@ -25,12 +25,18 @@ def isolated_repository(tmp_path, monkeypatch):
     return repo
 
 
-def add_discovery(repository, *, url=BASE_URL, result=None):
+def add_discovery(
+    repository,
+    *,
+    url=BASE_URL,
+    result=None,
+    category="job_search",
+):
     return repository.save_discovery_result(
         municipality_code="4305108",
         municipality_name="Caxias do Sul",
         state="RS",
-        category="job_search",
+        category=category,
         query="auxiliar administrativo",
         normalized_url=url,
         result=result or {"title": "Vaga encontrada", "url": url},
@@ -127,6 +133,65 @@ def test_enqueue_pending_extractions_adds_only_missing_items(isolated_repository
     assert added == 1
     assert len(isolated_repository.list_extraction_queue()) == 2
     assert isolated_repository.enqueue_pending_extractions(limit=10) == 0
+
+
+def test_social_discoveries_are_not_added_to_automatic_extraction_queue(
+    isolated_repository,
+):
+    social = add_discovery(
+        isolated_repository,
+        url="https://www.facebook.com/groups/vagas/posts/123",
+        category="social:facebook",
+    )
+    ordinary = add_discovery(
+        isolated_repository,
+        url="https://empresa.example/vagas/456",
+        category="municipality:RS",
+    )
+
+    added = isolated_repository.enqueue_pending_extractions(limit=10)
+
+    queued = isolated_repository.list_extraction_queue()
+    assert added == 1
+    assert len(queued) == 1
+    assert queued[0]["discovery_result_id"] == ordinary["id"]
+    assert queued[0]["discovery_result_id"] != social["id"]
+
+
+def test_social_discovery_cannot_be_manually_enqueued_for_page_fetch(
+    isolated_repository,
+):
+    social = add_discovery(
+        isolated_repository,
+        url="https://www.facebook.com/groups/vagas/posts/123",
+        category="social:facebook",
+    )
+
+    with pytest.raises(ValueError, match="redes sociais"):
+        isolated_repository.enqueue_extraction(social["id"])
+
+    assert isolated_repository.list_extraction_queue() == []
+
+
+def test_list_discovery_results_filters_by_category(isolated_repository):
+    add_discovery(
+        isolated_repository,
+        url="https://empresa.example/vagas/1",
+        category="municipality:RS",
+    )
+    add_discovery(
+        isolated_repository,
+        url="https://www.facebook.com/groups/vagas/posts/123",
+        category="social:facebook",
+    )
+
+    rows = isolated_repository.list_discovery_results(
+        state="RS",
+        category="social:facebook",
+    )
+
+    assert len(rows) == 1
+    assert rows[0]["category"] == "social:facebook"
 
 
 def test_claim_next_extraction_returns_lease_and_discovery(isolated_repository):
