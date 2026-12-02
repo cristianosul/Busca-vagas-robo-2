@@ -60,6 +60,13 @@ NATIONAL_SEARCHES = {
         "SINE vagas de emprego fontes oficiais estaduais municipais Brasil",
         "secretarias do trabalho vagas de emprego estados municípios Brasil",
     ),
+    # Pesquisa somente conteúdo público que o mecanismo de busca consiga
+    # indexar. Não acessa grupos privados, sessões autenticadas ou conteúdo
+    # protegido por login.
+    "social_media_jobs": (
+        'site:facebook.com/groups ("vagas de emprego" OR "estamos contratando") Brasil',
+        'site:facebook.com ("vagas" OR "contratando" OR "envie currículo") Brasil',
+    ),
 }
 
 
@@ -672,172 +679,4 @@ class NationalDiscoveryCoordinator:
     def search_national(
         self,
         categories=None,
-        limit_per_query: int = 10,
-        include_geography=None,
-    ):
-        self._validate_limit(limit_per_query)
-
-        if include_geography is None:
-            include_geography = categories is None
-
-        if not isinstance(include_geography, bool):
-            raise ValueError(
-                "include_geography deve ser verdadeiro ou falso."
-            )
-
-        query_items = self._build_query_items(
-            categories=categories,
-            include_geography=include_geography,
-        )
-
-        return self._run_queries(
-            query_items,
-            limit_per_query,
-        )
-
-    def search_municipalities(
-        self,
-        batch_index: int = 0,
-        limit_per_query: int = 10,
-    ):
-        """Pesquisa vagas em um lote de municípios brasileiros."""
-
-        self._validate_limit(limit_per_query)
-
-        query_items = build_municipal_queries(
-            batch_index=batch_index,
-        )
-
-        return self._run_queries(
-            query_items,
-            limit_per_query,
-        )
-
-    def search_municipality(
-        self,
-        municipality: Municipality | dict,
-        limit_per_query: int = 10,
-    ):
-        """Pesquisa oportunidades em um único município brasileiro."""
-
-        self._validate_limit(limit_per_query)
-
-        if isinstance(municipality, Municipality):
-            code = municipality.code
-            name = municipality.name
-            state = municipality.state
-
-        elif isinstance(municipality, dict):
-            code = municipality.get("code")
-            name = municipality.get("name")
-            state = municipality.get("state")
-
-        else:
-            raise ValueError(
-                "Informe um município válido."
-            )
-
-        if (
-            not isinstance(code, str)
-            or len(code) != 7
-            or not code.isdigit()
-        ):
-            raise ValueError(
-                "O código do município deve conter 7 dígitos."
-            )
-
-        if (
-            not isinstance(name, str)
-            or not name.strip()
-        ):
-            raise ValueError(
-                "O nome do município é obrigatório."
-            )
-
-        if (
-            not isinstance(state, str)
-            or len(state) != 2
-            or not state.isalpha()
-            or state.upper() not in BRAZILIAN_STATE_CODES
-        ):
-            raise ValueError(
-                "A UF do município deve ser uma sigla brasileira válida."
-            )
-
-        name = name.strip()
-        state = state.upper()
-        expected_uf_code = UF_IBGE_CODES[state]
-        if code[:2] != expected_uf_code:
-            raise ValueError(
-                "O código IBGE do município não corresponde à UF informada."
-            )
-
-        catalog_municipality = next(
-            (
-                item
-                for item in load_brazilian_municipalities()
-                if item.code == code
-            ),
-            None,
-        )
-        if (
-            catalog_municipality is None
-            or catalog_municipality.name.casefold() != name.casefold()
-            or catalog_municipality.state != state
-        ):
-            raise ValueError(
-                "O código, nome e UF do município devem corresponder ao catálogo oficial do IBGE."
-            )
-
-        query = (
-            "vagas de emprego empresas contratando agências de emprego "
-            f"SINE {name} {state}"
-        )
-
-        if len(query) > MAX_QUERY_LENGTH:
-            raise ValueError(
-                "A consulta municipal ultrapassou o limite permitido."
-            )
-
-        query_items = (
-            (
-                f"municipality:{state}",
-                query,
-                name,
-                state,
-            ),
-        )
-
-        return self._run_queries(
-            query_items,
-            limit_per_query,
-        )
-
-    def search_company(
-        self,
-        company_name: str,
-        limit_per_query: int = 10,
-    ):
-        self._validate_limit(limit_per_query)
-
-        queries = build_company_queries(company_name)
-
-        query_items = [
-            ("company", query)
-            for query in queries
-        ]
-
-        return self._run_queries(
-            query_items,
-            limit_per_query,
-        )
-
-    @staticmethod
-    def inspect_official_site(
-        company_name: str,
-        official_site_url: str,
-    ) -> Sequence[CareerPageCandidate]:
-        return discover_career_pages(
-            company_name,
-            official_site_url,
-        )
+       
