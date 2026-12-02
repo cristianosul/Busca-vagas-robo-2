@@ -21,6 +21,7 @@ from app.repository import (
     get_source_record,
     list_sources,
     update_source_status,
+    list_discovery_results,
 )
 from app.search_engine import (
     SearchEngine,
@@ -386,6 +387,65 @@ def discover_national_sources(
         )
 
 
+@app.get("/admin/discoveries")
+def get_saved_discoveries(
+    municipality_code: str | None = Query(
+        default=None,
+        min_length=7,
+        max_length=7,
+        pattern=r"^\d{7}$",
+    ),
+    state: str | None = Query(
+        default=None,
+        min_length=2,
+        max_length=2,
+        pattern=r"^[A-Za-z]{2}$",
+    ),
+    category: str | None = Query(
+        default=None,
+        min_length=2,
+        max_length=80,
+    ),
+    limit: int = Query(default=100, ge=1, le=200),
+    x_admin_token: str | None = Header(
+        default=None,
+        alias="X-Admin-Token",
+    ),
+):
+    """Lista descobertas brutas salvas, sem aprovar ou publicar oportunidades."""
+
+    require_source_admin(x_admin_token)
+
+    try:
+        results = list_discovery_results(
+            municipality_code=municipality_code,
+            state=state,
+            category=category,
+            limit=limit,
+        )
+        return {
+            "total": len(results),
+            "filters": {
+                "municipality_code": municipality_code,
+                "state": state.upper() if state else None,
+                "category": category,
+                "limit": limit,
+            },
+            "results": results,
+            "publishing_enabled": False,
+        }
+
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    except Exception:
+        logger.exception("Erro ao consultar descobertas salvas")
+        raise HTTPException(
+            status_code=500,
+            detail="Não foi possível consultar as descobertas salvas.",
+        )
+
+
 @app.post("/api/discovery/company")
 def discover_company_sources(
     company_name: str = Query(..., min_length=2, max_length=150),
@@ -680,173 +740,4 @@ def register_municipality_batch_endpoint(
         ) from exc
 
     except Exception:
-        logger.exception("Erro ao registrar lote municipal")
-
-        raise HTTPException(
-            status_code=500,
-            detail="Não foi possível registrar o lote municipal.",
-        )
-
-
-@app.post("/api/sources", status_code=201)
-def create_source(
-    source: SourceCreate,
-    x_admin_token: str | None = Header(
-        default=None,
-        alias="X-Admin-Token",
-    ),
-):
-    require_source_admin(x_admin_token)
-
-    if source.enabled:
-        raise HTTPException(
-            status_code=403,
-            detail=(
-                "Uma nova fonte deve ser cadastrada desativada. "
-                "A ativação depende de um processo interno de verificação."
-            ),
-        )
-
-    try:
-        return save_source(source)
-
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=409,
-            detail=str(exc),
-        ) from exc
-
-    except Exception:
-        logger.exception("Erro ao cadastrar fonte")
-
-        raise HTTPException(
-            status_code=500,
-            detail="Não foi possível cadastrar a fonte.",
-        )
-
-
-@app.get("/api/sources")
-def get_sources(
-    enabled_only: bool = False,
-    limit: int = Query(default=100, ge=1, le=500),
-    x_admin_token: str | None = Header(
-        default=None,
-        alias="X-Admin-Token",
-    ),
-):
-    require_source_admin(x_admin_token)
-
-    try:
-        return list_sources(
-            enabled_only=enabled_only,
-            limit=limit,
-        )
-
-    except Exception:
-        logger.exception("Erro ao consultar fontes")
-
-        raise HTTPException(
-            status_code=500,
-            detail="Não foi possível consultar as fontes.",
-        )
-
-
-@app.get("/api/sources/{source_id}")
-def get_source(
-    source_id: str,
-    x_admin_token: str | None = Header(
-        default=None,
-        alias="X-Admin-Token",
-    ),
-):
-    require_source_admin(x_admin_token)
-
-    try:
-        source = get_source_record(source_id)
-
-        if not source:
-            raise HTTPException(
-                status_code=404,
-                detail="Fonte não encontrada.",
-            )
-
-        return source
-
-    except HTTPException:
-        raise
-
-    except Exception:
-        logger.exception("Erro ao consultar fonte")
-
-        raise HTTPException(
-            status_code=500,
-            detail="Não foi possível consultar a fonte.",
-        )
-
-
-@app.patch("/api/sources/{source_id}")
-def change_source_status(
-    source_id: str,
-    update: SourceStatusUpdate,
-    x_admin_token: str | None = Header(
-        default=None,
-        alias="X-Admin-Token",
-    ),
-):
-    require_source_admin(x_admin_token)
-
-    try:
-        if update.enabled:
-            source = get_source_record(source_id)
-
-            if not source:
-                raise HTTPException(
-                    status_code=404,
-                    detail="Fonte não encontrada.",
-                )
-
-            raise HTTPException(
-                status_code=403,
-                detail=(
-                    "A ativação direta de fontes está bloqueada. "
-                    "É necessária uma verificação interna antes da ativação."
-                ),
-            )
-
-        source = update_source_status(
-            source_id,
-            update.enabled,
-        )
-
-        if not source:
-            raise HTTPException(
-                status_code=404,
-                detail="Fonte não encontrada.",
-            )
-
-        return source
-
-    except HTTPException:
-        raise
-
-    except Exception:
-        logger.exception("Erro ao atualizar fonte")
-
-        raise HTTPException(
-            status_code=500,
-            detail="Não foi possível atualizar a fonte.",
-        )
-
-
-@app.get("/")
-def root():
-    return {
-        "name": "Busca Vagas — Robô 2",
-        "stage": "estrutura de triagem",
-        "message": (
-            "Pesquisa nacional e publicação externa "
-            "ainda desativadas."
-        ),
-        "publishing_enabled": False,
-    }
-    
+ 
