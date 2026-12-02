@@ -1,7 +1,7 @@
-"""Sinais conservadores de qualidade para descobertas brutas; sem escrita no banco."""
+"""Classificação conservadora de descobertas brutas; não altera o banco."""
 import re
 import unicodedata
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from urllib.parse import urlsplit
 
 UF_NAMES = {
@@ -18,13 +18,28 @@ MONTHS = {name:i for i,name in enumerate(
      "agosto","setembro","outubro","novembro","dezembro"), 1)}
 
 def plain(value):
-    value = unicodedata.normalize("NFKD", value.casefold())
+    value = unicodedata.normalize("NFKD", str(value).casefold())
     return "".join(c for c in value if not unicodedata.combining(c))
 
+def _valid_date(year, month, day):
+    try:
+        return date(int(year), int(month), int(day))
+    except (TypeError, ValueError):
+        return None
+
 def extract_publication_date(text):
-    """Extrai datas explícitas; deliberadamente ignora last_seen_at."""
+    """Extrai datas explícitas, inclusive Posted: ISO; ignora last_seen_at."""
     if not isinstance(text, str):
         return None
+    # Datas ISO com ou sem horário/fuso, comuns nos metadados de redes sociais.
+    iso = re.search(
+        r"\b(20\d{2})-(\d{2})-(\d{2})(?:[Tt ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?",
+        text,
+    )
+    if iso:
+        found = _valid_date(*iso.groups())
+        if found:
+            return found
     for pattern, order in (
         (r"\b(20\d{2})-(\d{1,2})-(\d{1,2})\b", "ymd"),
         (r"\b(\d{1,2})[/.](\d{1,2})[/.](20\d{2})\b", "dmy"),
@@ -32,57 +47,76 @@ def extract_publication_date(text):
         match = re.search(pattern, text)
         if match:
             a,b,c = map(int, match.groups())
-            try:
-                return date(a,b,c) if order == "ymd" else date(c,b,a)
-            except ValueError:
-                return None
+            found = _valid_date(a,b,c) if order == "ymd" else _valid_date(c,b,a)
+            if found:
+                return found
     normalized = plain(text)
     months = "|".join(MONTHS)
     match = re.search(rf"\b(\d{{1,2}})\s+de\s+({months})\s+de\s+(20\d{{2}})\b", normalized)
     if match:
-        try:
-            return date(int(match.group(3)), MONTHS[match.group(2)], int(match.group(1)))
-        except ValueError:
-            return None
+        return _valid_date(match.group(3), MONTHS[match.group(2)], match.group(1))
     return None
 
 def classify_type(title, url, snippet):
+    title_n = plain(title)
     text = plain(f"{title} {snippet}")
     host = (urlsplit(url).hostname or "").lower()
-    if "facebook.com/groups/" in url.lower() or "grupo de vagas" in text:
+    path = (urlsplit(url).path or "").lower()
+
+    # Uma URL de grupo não identifica uma publicação individual.
+    if "facebook.com/groups/" in url.lower() and "/posts/" not in path:
         return "job_group"
-    if any(x in text for x in ("noticia", "reportagem", "jornal", "saiba como", "mil vagas abertas")):
+    news_cues = (
+        "noticia", "reportagem", "jornal", "saiba como", "segundo a",
+        "mil vagas", "mil oportunidades", "mais de ", "materia publicada",
+        "nesta sexta", "nesta terca", "para esta terca", "disponiveis nas agencias",
+    )
+    if any(cue in text for cue in news_cues):
         return "news"
     if host.endswith("gov.br") or (
-        any(x in text for x in ("sine", "secretaria do trabalho", "portal do trabalhador"))
-        and any(x in text for x in ("servico", "atendimento", "como funciona", "cadastro"))
+        any(x in text for x in ("sine", "secretaria do trabalho", "portal do trabalhador", "casa do trabalhador"))
+        and any(x in text for x in ("servico", "atendimento", "como funciona", "cadastro", "atualizadas diariamente"))
     ):
         return "institutional_portal"
     if any(x in text for x in ("agencia de emprego", "consultoria de recrutamento", "headhunter")):
         return "agency"
-    if any(x in text for x in ("contratando", "envie seu curriculo", "vagas abertas", "requisitos", "candidatar")):
+    if any(x in text for x in ("contratando", "envie seu curriculo", "vaga para", "vagas abertas", "requisitos", "candidatar")):
         return "individual_vacancy"
     if "facebook.com" in host:
-        return "job_group"
+        return "individual_vacancy" if "/posts/" in path else "job_group"
     return "generic_page"
 
-def location_signal(text, target_state):
+def location_signal(text, municipality_name, target_state):
+    """Só marca incompatibilidade quando há localidade explícita e inequívoca."""
     normalized = plain(text)
-    target_state = target_state.upper()
-    for uf, name in UF_NAMES.items():
-        if uf == target_state:
+    city = plain(municipality_name)
+    state = target_state.upper()
+
+    # A cidade-alvo explícita prevalece sobre menções contextuais a outros estados.
+    if city and re.search(rf"\b{re.escape(city)}\b", normalized):
+        return "consistent"
+    # UF divergente só conta quando ligada a um marcador de local/endereço,
+    # evitando interpretar menções editoriais a outros estados como localização.
+    for uf in UF_NAMES:
+        if uf == state:
             continue
-        if re.search(rf"(?:/|-|,|\()\s*{uf}\b", normalized, re.I) or re.search(rf"\b{re.escape(name)}\b", normalized):
+        pattern = rf"(?:local|localizacao|endereco|📍|unidade|loja)\s*[:\-]?\s*[^.\n]{{0,100}}(?:[,/\-]\s*|\s+)\b{uf}\b"
+        if re.search(pattern, normalized, re.I):
             return "mismatch"
-    target = plain(UF_NAMES.get(target_state, target_state))
-    if re.search(rf"\b{re.escape(target)}\b", normalized) or re.search(
-        rf"(?:/|-|,|\()\s*{target_state}\b", text, re.I
-    ):
+    # Nome de outro município seguido de UF em formato típico de localização.
+    if re.search(r"(?:,\s*|/\s*|\-\s*)(?:ac|al|ap|am|ba|ce|df|es|go|ma|mt|ms|mg|pa|pb|pr|pe|pi|rj|rn|rs|ro|rr|sc|sp|se|to)\b", normalized):
+        # Não inferir mismatch apenas de UF; confirmar se há marcador geográfico.
+        if re.search(r"\b(?:local|localizacao|endereco|cidade|bairro)\b", normalized):
+            for uf in UF_NAMES:
+                if uf != state and re.search(rf"(?:[,/ -]){uf}\b", normalized):
+                    return "mismatch"
+    target_name = plain(UF_NAMES.get(state, state))
+    if re.search(rf"\b{re.escape(target_name)}\b", normalized) or re.search(rf"(?:[,/ -]){state}\b", text, re.I):
         return "consistent"
     return "not_confirmed"
 
 def assess_discovery(result, *, municipality_name, state, today=None, stale_after_days=45):
-    """Classifica sem aprovar/rejeitar, excluir ou alterar a descoberta."""
+    """Produz sinais para revisão; nunca aprova, rejeita ou exclui."""
     if not isinstance(result, dict):
         result = {}
     if not isinstance(municipality_name, str) or not municipality_name.strip():
@@ -96,7 +130,7 @@ def assess_discovery(result, *, municipality_name, state, today=None, stale_afte
     snippet = result.get("snippet") if isinstance(result.get("snippet"), str) else ""
     text = f"{title} {snippet}"
     kind = classify_type(title, url, snippet)
-    location = location_signal(text, state)
+    location = location_signal(text, municipality_name, state)
     published = extract_publication_date(text)
     reference = today or date.today()
     if published is None:
@@ -109,7 +143,7 @@ def assess_discovery(result, *, municipality_name, state, today=None, stale_afte
         date_status = "recent"
     flags = []
     if location == "mismatch":
-        flags.append("possible_wrong_state")
+        flags.append("possible_wrong_location")
     elif location == "not_confirmed":
         flags.append("location_not_confirmed")
     if date_status == "stale":
