@@ -65,12 +65,29 @@ def extract_publication_month(url):
         return None
     return {"year": int(match.group(1)), "month": int(match.group(2))}
 
+def _official_state_host(host):
+    """Identifica domínios oficiais estaduais no padrão uf.gov.br."""
+    labels = (host or "").lower().split(".")
+    if len(labels) >= 3 and labels[-1] == "br" and labels[-2] == "gov":
+        candidate = labels[-3].upper()
+        if candidate in UF_NAMES:
+            return candidate
+    # Ex.: sedepe.pe.gov.br
+    for label in labels[:-2]:
+        if label.upper() in UF_NAMES and label.lower() not in ("gov", "www"):
+            return label.upper()
+    return None
+
 def classify_type(title, url, snippet):
     text = plain(f"{title} {snippet}")
     host = (urlsplit(url).hostname or "").lower()
     path = (urlsplit(url).path or "").lower()
     if "facebook.com/groups/" in (url or "").lower() and "/posts/" not in path:
         return "job_group"
+    # Agregadores/editoriais de terceiros não viram portais oficiais nem vagas individuais
+    # apenas por usarem expressões genéricas como "vagas abertas" no título.
+    if host == "hpg.com.br" or host.endswith(".hpg.com.br"):
+        return "generic_page"
     news_cues = (
         "noticia", "reportagem", "jornal", "saiba como", "segundo a",
         "mil vagas", "mil oportunidades", "mais de ", "materia publicada",
@@ -78,10 +95,16 @@ def classify_type(title, url, snippet):
     )
     if any(cue in text for cue in news_cues):
         return "news"
-    if host.endswith("gov.br") or (
-        any(x in text for x in ("sine", "secretaria do trabalho", "portal do trabalhador", "casa do trabalhador"))
-        and any(x in text for x in ("servico", "atendimento", "como funciona", "cadastro", "atualizadas diariamente"))
-    ):
+    # Portal institucional exige domínio oficial ou identificação oficial inequívoca.
+    if host == "gov.br" or host.endswith(".gov.br"):
+        return "institutional_portal"
+    if _official_state_host(host):
+        return "institutional_portal"
+    if any(x in text for x in (
+        "secretaria de desenvolvimento profissional e empreendedorismo",
+        "secretaria estadual do trabalho", "fundacao gaucha do trabalho",
+        "fundação gaúcha do trabalho", "agencia fgtas/sine",
+    )):
         return "institutional_portal"
     if any(x in text for x in ("agencia de emprego", "consultoria de recrutamento", "headhunter")):
         return "agency"
@@ -91,33 +114,55 @@ def classify_type(title, url, snippet):
         return "individual_vacancy" if "/posts/" in path else "job_group"
     return "generic_page"
 
+def _text_state(text):
+    normalized = plain(text)
+    for uf, name in UF_NAMES.items():
+        if re.search(rf"\b(?:todo o estado de|em todo o estado de|estado de|agencias do sine do|agencias de trabalho de todo o estado de)\s+{re.escape(name)}\b", normalized):
+            return uf
+    return None
+
 def geographic_scope(title, url, snippet, kind):
-    """Escopo provável da fonte; não equivale à localização de cada vaga."""
+    """Escopo da fonte: national, state, local_or_mixed ou unknown."""
     host = (urlsplit(url).hostname or "").lower()
     text = plain(f"{title} {snippet}")
-    labels = host.split(".")
-    if host in ("gov.br", "www.gov.br") or (
-        host.endswith(".gov.br") and len(labels) >= 4 and labels[-3] not in {
-            uf.lower() for uf in UF_NAMES
-        }
-    ) or any(x in text for x in (
+    if host == "gov.br" or (host.endswith(".gov.br") and not _official_state_host(host)):
+        return "national"
+    if _official_state_host(host) or _text_state(text):
+        return "state"
+    if any(x in text for x in (
         "sistema nacional de emprego", "em todo o pais", "todo o territorio nacional",
         "vagas no seu municipio", "rede nacional",
     )):
         return "national"
-    if any(x in text for x in (
-        "todo o estado", "em todo o estado", "agencias do sine do rs",
-        "agencias de trabalho de todo o estado",
-    )):
-        return "state"
     if kind in ("job_group", "individual_vacancy") or any(
-        x in text for x in ("caxias do sul", "recife", "sao paulo", "piracicaba", "mog i guacu")
+        x in text for x in ("caxias do sul", "recife", "sao paulo", "piracicaba", "mogi guacu")
     ):
         return "local_or_mixed"
     return "unknown"
 
-def location_signal(text, municipality_name, target_state, *, kind="generic_page"):
-    """Detecta divergência explícita e separa resultados com múltiplas localidades."""
+def _explicit_other_ufs(text, target_state):
+    """UFs ligadas a uma localidade explícita; ignora siglas soltas no texto."""
+    found = set()
+    patterns = (
+        rf"\b[\wÀ-ÿ][\wÀ-ÿ .'-]{{1,55}}?\s*(?:/|,|-)\s*({UF_PATTERN})\b",
+        rf"\b(?:local|endereco|endereço|📍)\s*[:\-]?\s*[\wÀ-ÿ][\wÀ-ÿ .'-]{{1,55}}?\s+({UF_PATTERN})\b",
+    )
+    for pattern in patterns:
+        for match in re.finditer(pattern, text, re.I):
+            uf = match.group(1).upper()
+            if uf != target_state.upper():
+                found.add(uf)
+    normalized = plain(text)
+    for uf, name in UF_NAMES.items():
+        if uf == target_state.upper():
+            continue
+        if re.search(rf"\b(?:em|no estado de|para|na cidade de)\s+{re.escape(name)}\b", normalized):
+            found.add(uf)
+    return found
+
+def location_signal(text, municipality_name, target_state, *, kind="generic_page",
+                    geographic_scope_value="unknown", source_state=None):
+    """Avalia localização sem confundir abrangência da fonte com local de cada vaga."""
     normalized = plain(text)
     city = plain(municipality_name)
     state = target_state.upper()
@@ -126,33 +171,15 @@ def location_signal(text, municipality_name, target_state, *, kind="generic_page
         re.search(rf"\b{re.escape(plain(UF_NAMES.get(state, state)))}\b", normalized)
         or re.search(rf"(?:[,/ -]){state}\b", text, re.I)
     )
-
-    # Localidade explícita seguida de UF: "Piracicaba/SP", "Mogi Guaçu - SP".
-    other_ufs = set()
-    for match in re.finditer(rf"\b({UF_PATTERN})\b", text, re.I):
-        uf = match.group(1).upper()
-        if uf != state:
-            before = text[max(0, match.start()-90):match.start()]
-            after = text[match.end():match.end()+30]
-            if re.search(r"(?:/|,|\-)\s*$", before) or re.search(
-                r"^\s*(?:[,/\-]|br\b)", after, re.I
-            ) or re.search(r"\b(?:local|endereco|endereço|📍)\b", before, re.I):
-                other_ufs.add(uf)
-
-    # Nomes de estados por extenso são fortes sinais geográficos apenas com contexto.
-    normalized_other_states = set()
-    for uf, state_name in UF_NAMES.items():
-        if uf == state:
-            continue
-        if re.search(rf"\b{re.escape(state_name)}\b", normalized):
-            normalized_other_states.add(uf)
-
-    explicit_other = bool(other_ufs or normalized_other_states)
-    if has_target_city or has_target_state:
-        if explicit_other:
-            return "mixed"
-        return "consistent"
-    if explicit_other:
+    if geographic_scope_value == "national":
+        return "consistent" if has_target_city else "not_confirmed"
+    if geographic_scope_value == "state" and source_state:
+        return "consistent" if source_state.upper() == state else "mismatch"
+    other_ufs = _explicit_other_ufs(text, state)
+    has_target = has_target_city or has_target_state
+    if has_target:
+        return "mixed" if other_ufs else "consistent"
+    if other_ufs:
         return "mismatch"
     return "not_confirmed"
 
@@ -171,7 +198,13 @@ def assess_discovery(result, *, municipality_name, state, today=None, stale_afte
     snippet = result.get("snippet") if isinstance(result.get("snippet"), str) else ""
     text = f"{title} {snippet}"
     kind = classify_type(title, url, snippet)
-    location = location_signal(text, municipality_name, state, kind=kind)
+    scope = geographic_scope(title, url, snippet, kind)
+    host = (urlsplit(url).hostname or "").lower()
+    source_state = _official_state_host(host) or _text_state(text)
+    location = location_signal(
+        text, municipality_name, state, kind=kind,
+        geographic_scope_value=scope, source_state=source_state,
+    )
     published = extract_publication_date(text)
     month_hint = extract_publication_month(url) if published is None else None
     reference = today or date.today()
@@ -183,7 +216,6 @@ def assess_discovery(result, *, municipality_name, state, today=None, stale_afte
         date_status = "stale"
     else:
         date_status = "recent"
-    scope = geographic_scope(title, url, snippet, kind)
     flags = []
     if location == "mismatch":
         flags.append("possible_wrong_location")
