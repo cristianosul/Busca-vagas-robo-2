@@ -991,6 +991,54 @@ def test_postgres_filters_discovery_results_by_state(postgres_database):
     assert rows[0]["state"] == "RS"
 
 
+def test_postgres_filters_discovery_results_by_category(postgres_database):
+    save_result(category="municipality:RS")
+    save_result(
+        category="social:facebook",
+        query="vagas públicas no Facebook",
+        url="https://www.facebook.com/groups/vagas/posts/123",
+    )
+
+    rows = repository.list_discovery_results(category="social:facebook")
+
+    assert len(rows) == 1
+    assert rows[0]["category"] == "social:facebook"
+
+
+def test_postgres_automatic_extraction_queue_skips_social_discoveries(
+    postgres_database,
+):
+    social = save_result(
+        category="social:facebook",
+        url="https://www.facebook.com/groups/vagas/posts/123",
+    )
+    official = save_result(
+        category="municipality:RS",
+        query="auxiliar administrativo",
+        url="https://empresa.example/vaga/456",
+    )
+
+    added = repository.enqueue_pending_extractions(limit=10)
+    queued = repository.list_extraction_queue()
+
+    assert added == 1
+    assert len(queued) == 1
+    assert queued[0]["discovery_result_id"] == official["id"]
+    assert queued[0]["discovery_result_id"] != social["id"]
+
+
+def test_postgres_manual_extraction_rejects_social_discovery(postgres_database):
+    social = save_result(
+        category="social:facebook",
+        url="https://www.facebook.com/groups/vagas/posts/123",
+    )
+
+    with pytest.raises(ValueError, match="redes sociais"):
+        repository.enqueue_extraction(social["id"])
+
+    assert repository.list_extraction_queue() == []
+
+
 def test_postgres_rejects_invalid_discovery_municipality_code(postgres_database):
     with pytest.raises(ValueError):
         save_result(municipality_code="123")
