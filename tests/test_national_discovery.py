@@ -180,7 +180,7 @@ def test_build_national_queries_includes_all_categories():
         .build_national_queries()
     )
 
-    assert len(queries) == 12
+    assert len(queries) == 14
     assert len(queries) == len(set(queries))
 
     for category_queries in national_discovery.NATIONAL_SEARCHES.values():
@@ -197,6 +197,7 @@ def test_build_national_queries_includes_all_categories():
         "headhunters",
         "ats",
         "regional_public_sources",
+        "social_media_jobs",
     ],
 )
 def test_build_national_queries_accepts_each_category(category):
@@ -1031,7 +1032,8 @@ def test_search_municipality_accepts_municipality_object(
     report = coordinator.search_municipality(municipality)
 
     assert report.results == (result,)
-    assert len(engine.calls) == 1
+    assert len(engine.calls) == 2
+    assert report.queries[1].startswith("site:facebook.com")
 
 
 def test_search_municipality_accepts_dictionary(fake_engine_class):
@@ -1059,7 +1061,7 @@ def test_search_municipality_accepts_dictionary(fake_engine_class):
     assert report.results == (result,)
 
 
-def test_search_municipality_executes_only_one_query(fake_engine_class):
+def test_search_municipality_executes_general_and_facebook_queries(fake_engine_class):
     municipality = {
         "code": "4300034",
         "name": "Aceguá",
@@ -1071,9 +1073,41 @@ def test_search_municipality_executes_only_one_query(fake_engine_class):
 
     report = coordinator.search_municipality(municipality)
 
-    assert len(engine.calls) == 1
-    assert len(report.queries) == 1
-    assert engine.calls[0][1] == 10
+    assert len(engine.calls) == 2
+    assert len(report.queries) == 2
+    assert "SINE Aceguá RS" in report.queries[0]
+    assert report.queries[1].startswith("site:facebook.com")
+    assert all(call[1] == 10 for call in engine.calls)
+
+
+def test_search_municipality_records_facebook_category_and_location(
+    fake_engine_class,
+):
+    municipality = {
+        "code": "4300034",
+        "name": "Aceguá",
+        "state": "RS",
+    }
+    social_query = (
+        'site:facebook.com ("vagas de emprego" OR "estamos contratando" '
+        'OR "envie currículo") "Aceguá" RS'
+    )
+    result = make_result(
+        "https://www.facebook.com/groups/vagas.acegua/posts/123",
+        title="Oportunidade em Aceguá",
+    )
+    engine = fake_engine_class({social_query: [result]})
+    coordinator = national_discovery.NationalDiscoveryCoordinator(engine)
+
+    report = coordinator.search_municipality(municipality)
+
+    assert len(report.results) == 1
+    assert len(report.matches) == 1
+    match = report.matches[0]
+    assert match.category == "social:facebook"
+    assert match.municipality == "Aceguá"
+    assert match.state == "RS"
+    assert match.result == result
 
 
 def test_search_municipality_records_city_and_state(fake_engine_class):
