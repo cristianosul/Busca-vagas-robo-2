@@ -43,7 +43,12 @@ def add_discovery(repository, *, url=BASE_URL, result=None):
         category="job_search",
         query="auxiliar administrativo",
         normalized_url=url,
-        result=result or {"title": "Vaga encontrada", "url": url, "provider": "Página oficial"},
+        result=result or {
+            "title": "Contratando Auxiliar administrativo - Caxias do Sul/RS",
+            "url": url,
+            "snippet": "Vaga para auxiliar administrativo em Caxias do Sul, RS. Envie seu currículo e confira os requisitos.",
+            "provider": "Página oficial",
+        },
     )
 
 
@@ -146,7 +151,11 @@ def test_run_worker_processes_only_requested_batch_and_initializes(
     add_discovery(
         isolated_repository,
         url="https://empresa.example/vagas/2",
-        result={"title": "Outra vaga", "url": "https://empresa.example/vagas/2"},
+        result={
+            "title": "Contratando Assistente financeiro - Caxias do Sul/RS",
+            "url": "https://empresa.example/vagas/2",
+            "snippet": "Vaga para assistente financeiro em Caxias do Sul, RS. Envie seu currículo.",
+        },
     )
     monkeypatch.setattr(worker, "fetch_job_page", lambda _url: fake_fetch())
     initialized = []
