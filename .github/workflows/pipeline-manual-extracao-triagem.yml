@@ -1,0 +1,106 @@
+name: Pipeline manual de extração e triagem — Robô 2
+
+on:
+  workflow_dispatch:
+    inputs:
+      extraction_batch_size:
+        description: "Quantidade máxima de páginas para ler (1 a 100)"
+        required: true
+        default: "3"
+        type: string
+      extraction_enqueue_limit:
+        description: "Quantidade máxima de novas páginas elegíveis na fila (1 a 5000)"
+        required: true
+        default: "30"
+        type: string
+      triage_batch_size:
+        description: "Quantidade máxima de extrações para enviar à triagem (1 a 100)"
+        required: true
+        default: "3"
+        type: string
+      triage_enqueue_limit:
+        description: "Quantidade máxima de extrações completas na fila de triagem (1 a 5000)"
+        required: true
+        default: "30"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: robo2-pipeline-manual-extracao-triagem
+  cancel-in-progress: false
+
+jobs:
+  pipeline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      PUBLISHING_ENABLED: "false"
+      PYTHONUNBUFFERED: "1"
+
+    steps:
+      - name: Baixar repositório
+        uses: actions/checkout@v7
+
+      - name: Preparar Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Instalar dependências
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Validar configuração e limites
+        env:
+          EXTRACTION_BATCH_SIZE: ${{ inputs.extraction_batch_size }}
+          EXTRACTION_ENQUEUE_LIMIT: ${{ inputs.extraction_enqueue_limit }}
+          TRIAGE_BATCH_SIZE: ${{ inputs.triage_batch_size }}
+          TRIAGE_ENQUEUE_LIMIT: ${{ inputs.triage_enqueue_limit }}
+        run: |
+          if [ -z "$DATABASE_URL" ]; then
+            echo "::error::DATABASE_URL não configurada."
+            exit 1
+          fi
+          if [ "$PUBLISHING_ENABLED" != "false" ]; then
+            echo "::error::A publicação precisa permanecer desativada."
+            exit 1
+          fi
+          python - <<'PY'
+          import os
+          limits = {
+              "EXTRACTION_BATCH_SIZE": 100,
+              "EXTRACTION_ENQUEUE_LIMIT": 5000,
+              "TRIAGE_BATCH_SIZE": 100,
+              "TRIAGE_ENQUEUE_LIMIT": 5000,
+          }
+          for name, maximum in limits.items():
+              value = os.environ[name]
+              if not value.isdigit() or not 1 <= int(value) <= maximum:
+                  raise SystemExit(f"{name} precisa ser inteiro entre 1 e {maximum}.")
+          print("Configuração validada; credenciais não serão exibidas.")
+          print("Publicação automática: DESATIVADA.")
+          PY
+
+      - name: Extrair páginas elegíveis
+        env:
+          BATCH_SIZE: ${{ inputs.extraction_batch_size }}
+          ENQUEUE_LIMIT: ${{ inputs.extraction_enqueue_limit }}
+        run: |
+          python -m app.extraction_worker \
+            --batch-size "$BATCH_SIZE" \
+            --enqueue-limit "$ENQUEUE_LIMIT" \
+            --log-level INFO
+
+      - name: Criar candidatas somente para revisão humana
+        env:
+          BATCH_SIZE: ${{ inputs.triage_batch_size }}
+          ENQUEUE_LIMIT: ${{ inputs.triage_enqueue_limit }}
+        run: |
+          python -m app.candidate_triage_worker \
+            --batch-size "$BATCH_SIZE" \
+            --enqueue-limit "$ENQUEUE_LIMIT" \
+            --log-level INFO
