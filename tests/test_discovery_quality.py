@@ -7,14 +7,22 @@ def q(title, url, snippet, city="Recife", uf="PE"):
     return assess_discovery({"title": title, "url": url, "snippet": snippet},
                             municipality_name=city, state=uf, today=TODAY)
 
-def test_news_month_hint_without_inventing_day():
+def test_news_month_hint_without_inventing_day_and_old_month_is_stale():
     result = q("Agência FGTAS/Sine de Caxias do Sul tem 162 vagas; saiba como se candidatar",
                "https://gauchazh.clicrbs.com.br/pioneiro/geral/noticia/2026/01/teste",
                "O Sine de Caxias do Sul tinha vagas.", "Caxias do Sul", "RS")
     assert result["result_type"] == "news"
     assert result["location_status"] == "consistent"
     assert result["publication_date"] is None
+    assert result["publication_date_precision"] == "month"
     assert result["publication_month"] == {"year": 2026, "month": 1}
+    assert result["date_status"] == "stale"
+    assert "date_older_than_threshold" in result["flags"]
+
+def test_month_hint_near_cutoff_stays_unknown_not_falsely_recent():
+    result = q("Notícia de vagas", "https://example.com/noticia/2026/11/teste", "Vagas em Recife.")
+    assert result["publication_date"] is None
+    assert result["publication_month"] == {"year": 2026, "month": 11}
     assert result["date_status"] == "unknown"
 
 def test_national_gov_portal_is_not_mismatch_for_sp():
@@ -46,12 +54,26 @@ def test_caxias_group_does_not_false_flag_random_uf_mentions():
     assert result["result_type"] == "job_group"
     assert result["location_status"] == "consistent"
 
-def test_local_group_with_multiple_explicit_ufs_is_mixed():
+def test_group_location_uses_group_title_not_posts_from_other_cities():
+    result = q("Vagas de emprego SP", "https://facebook.com/groups/622892869698501",
+               "Post: vaga no Shopping Villa Lobos. Outra oportunidade em Minas Gerais. Vaga em Cumbica.",
+               "São Paulo", "SP")
+    assert result["result_type"] == "job_group"
+    assert result["location_status"] == "consistent"
+    assert "multiple_locations_detected" not in result["flags"]
+
+def test_group_without_target_location_is_not_confirmed_not_mixed():
+    result = q("Oportunidades de emprego", "https://facebook.com/groups/123456",
+               "Publicações sobre vagas em Caxias do Sul, RS e Campinas, SP.",
+               "Recife", "PE")
+    assert result["result_type"] == "job_group"
+    assert result["location_status"] == "not_confirmed"
+
+def test_local_group_with_multiple_explicit_ufs_in_title_is_mixed_no_longer_applies():
     result = q("Vagas de emprego SP", "https://facebook.com/groups/622892869698501",
                "Vaga no Shopping Villa Lobos, São Paulo. Outra oportunidade em Minas Gerais.",
                "São Paulo", "SP")
-    assert result["result_type"] == "job_group"
-    assert result["location_status"] == "mixed"
+    assert result["location_status"] == "consistent"
 
 def test_local_post_at_other_city_and_uf_is_mismatch():
     result = q("Tenda Atacado contratando", "https://facebook.com/empresa/posts/123",
@@ -69,11 +91,13 @@ def test_facebook_post_url_is_individual_vacancy():
                "Envie seu currículo para a vaga.")
     assert result["result_type"] == "individual_vacancy"
 
-def test_indeed_landing_page_is_generic():
+def test_indeed_landing_page_is_national_aggregator_not_recife_vacancy():
     result = q("Busca grátis de vagas de emprego | Indeed", "https://www.indeed.com/",
                "Vagas em Recife, PE, São Paulo, SP e Caruaru, PE.")
     assert result["result_type"] == "generic_page"
-    assert result["location_status"] == "mixed"
+    assert result["geographic_scope"] == "national"
+    assert result["location_status"] == "not_confirmed"
+    assert "source_scope_national" in result["flags"]
 
 def test_iso_date_is_extracted_and_old_post_flagged():
     result = q("Vaga de emprego em Piracicaba", "https://facebook.com/groups/x/posts/1",
