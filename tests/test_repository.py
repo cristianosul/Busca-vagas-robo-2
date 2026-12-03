@@ -39,7 +39,11 @@ def add_discovery(
         category=category,
         query="auxiliar administrativo",
         normalized_url=url,
-        result=result or {"title": "Vaga encontrada", "url": url},
+        result=result or {
+            "title": "Contratando Auxiliar administrativo - Caxias do Sul/RS",
+            "url": url,
+            "snippet": "Vaga para auxiliar administrativo em Caxias do Sul, RS. Envie seu currículo e confira os requisitos.",
+        },
     )
 
 
@@ -90,7 +94,7 @@ def test_discovery_is_saved_without_creating_candidate(isolated_repository):
     saved = add_discovery(isolated_repository)
 
     assert saved["id"] > 0
-    assert isolated_repository.list_discovery_results()[0]["result"]["title"] == "Vaga encontrada"
+    assert isolated_repository.list_discovery_results()[0]["result"]["title"] == "Contratando Auxiliar administrativo - Caxias do Sul/RS"
     assert isolated_repository.list_candidates() == []
 
 
@@ -133,6 +137,92 @@ def test_enqueue_pending_extractions_adds_only_missing_items(isolated_repository
     assert added == 1
     assert len(isolated_repository.list_extraction_queue()) == 2
     assert isolated_repository.enqueue_pending_extractions(limit=10) == 0
+
+
+
+
+def test_automatic_extraction_skips_news_generic_social_stale_and_wrong_location(
+    isolated_repository,
+):
+    eligible = add_discovery(
+        isolated_repository,
+        url="https://empresa.example/vagas/eligible",
+        result={
+            "title": "Contratando auxiliar administrativo",
+            "url": "https://empresa.example/vagas/eligible",
+            "snippet": "Vaga em Caxias do Sul/RS. Envie seu currículo.",
+        },
+    )
+    add_discovery(
+        isolated_repository,
+        url="https://news.example/noticia/1",
+        result={
+            "title": "Notícia: mais de 300 vagas de emprego",
+            "url": "https://news.example/noticia/1",
+            "snippet": "Reportagem sobre vagas divulgadas no estado.",
+        },
+    )
+    add_discovery(
+        isolated_repository,
+        url="https://www.indeed.com/",
+        result={
+            "title": "Busca grátis de vagas de emprego | Indeed",
+            "url": "https://www.indeed.com/",
+            "snippet": "Consulte oportunidades em várias cidades.",
+        },
+    )
+    add_discovery(
+        isolated_repository,
+        url="https://www.facebook.com/groups/x/posts/123",
+        result={
+            "title": "Contratando auxiliar",
+            "url": "https://www.facebook.com/groups/x/posts/123",
+            "snippet": "Vaga em Caxias do Sul/RS.",
+        },
+    )
+    add_discovery(
+        isolated_repository,
+        url="https://empresa.example/vagas/old",
+        result={
+            "title": "Contratando auxiliar",
+            "url": "https://empresa.example/vagas/old",
+            "snippet": "Vaga em Caxias do Sul/RS. Publicado em 10/01/2025.",
+        },
+    )
+    add_discovery(
+        isolated_repository,
+        url="https://empresa.example/vagas/wrong-city",
+        result={
+            "title": "Contratando vendedor",
+            "url": "https://empresa.example/vagas/wrong-city",
+            "snippet": "Vaga para vendedor em Piracicaba/SP.",
+        },
+    )
+
+    added = isolated_repository.enqueue_pending_extractions(limit=10)
+
+    queue = isolated_repository.list_extraction_queue()
+    assert added == 1
+    assert [item["discovery_result_id"] for item in queue] == [eligible["id"]]
+
+
+def test_manual_extraction_also_requires_an_individual_vacancy_page(
+    isolated_repository,
+):
+    news = add_discovery(
+        isolated_repository,
+        url="https://news.example/noticia/2",
+        result={
+            "title": "Notícia: vagas no SINE",
+            "url": "https://news.example/noticia/2",
+            "snippet": "Reportagem sobre vagas em Caxias do Sul.",
+        },
+    )
+
+    with pytest.raises(ValueError, match="não é vaga individual"):
+        isolated_repository.enqueue_extraction(news["id"])
+
+    assert isolated_repository.list_extraction_queue() == []
 
 
 def test_social_discoveries_are_not_added_to_automatic_extraction_queue(
@@ -205,7 +295,7 @@ def test_claim_next_extraction_returns_lease_and_discovery(isolated_repository):
     assert claimed["attempts"] == 1
     assert claimed["lease_token"]
     assert claimed["discovery_result"]["id"] == discovery["id"]
-    assert claimed["discovery_result"]["result"]["title"] == "Vaga encontrada"
+    assert claimed["discovery_result"]["result"]["title"] == "Contratando Auxiliar administrativo - Caxias do Sul/RS"
 
 
 def test_claim_does_not_return_same_running_task_twice(isolated_repository):
