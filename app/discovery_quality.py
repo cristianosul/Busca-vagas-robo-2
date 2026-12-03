@@ -10,13 +10,17 @@ UF_NAMES = {
     "MA":"maranhao","MT":"mato grosso","MS":"mato grosso do sul","MG":"minas gerais",
     "PA":"para","PB":"paraiba","PR":"parana","PE":"pernambuco","PI":"piaui",
     "RJ":"rio de janeiro","RN":"rio grande do norte","RS":"rio grande do sul",
-    "RO":"rondonia","RR":"roraima","SC":"santa catarina","SP":"sao paulo",
-    "SE":"sergipe","TO":"tocantins",
+    "RO":"rondonia","RR":"roraima","SC":"santa catarina","SE":"sergipe","SP":"sao paulo",
+    "TO":"tocantins",
 }
 MONTHS = {name:i for i,name in enumerate(
     ("janeiro","fevereiro","marco","abril","maio","junho","julho",
      "agosto","setembro","outubro","novembro","dezembro"), 1)}
 UF_PATTERN = r"AC|AL|AP|AM|BA|CE|DF|ES|GO|MA|MT|MS|MG|PA|PB|PR|PE|PI|RJ|RN|RS|RO|RR|SC|SP|SE|TO"
+NATIONAL_JOB_PLATFORMS = {
+    "indeed.com", "linkedin.com", "infojobs.com.br", "glassdoor.com.br",
+    "catho.com.br", "vagas.com.br", "empregos.com.br",
+}
 
 def plain(value):
     value = unicodedata.normalize("NFKD", str(value).casefold())
@@ -32,10 +36,7 @@ def extract_publication_date(text):
     """Extrai somente datas completas explícitas; não usa last_seen_at."""
     if not isinstance(text, str):
         return None
-    iso = re.search(
-        r"\b(20\d{2})-(\d{2})-(\d{2})(?:[Tt ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?",
-        text,
-    )
+    iso = re.search(r"\b(20\d{2})-(\d{2})-(\d{2})(?:[Tt ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?", text)
     if iso:
         found = _valid_date(*iso.groups())
         if found:
@@ -65,18 +66,24 @@ def extract_publication_month(url):
         return None
     return {"year": int(match.group(1)), "month": int(match.group(2))}
 
+def _month_bounds(year, month):
+    start = date(year, month, 1)
+    end = date(year, month + 1, 1) - timedelta(days=1) if month < 12 else date(year, 12, 31)
+    return start, end
+
 def _official_state_host(host):
-    """Identifica domínios oficiais estaduais no padrão uf.gov.br."""
     labels = (host or "").lower().split(".")
     if len(labels) >= 3 and labels[-1] == "br" and labels[-2] == "gov":
         candidate = labels[-3].upper()
         if candidate in UF_NAMES:
             return candidate
-    # Ex.: sedepe.pe.gov.br
     for label in labels[:-2]:
         if label.upper() in UF_NAMES and label.lower() not in ("gov", "www"):
             return label.upper()
     return None
+
+def _is_host_or_subdomain(host, domain):
+    return host == domain or host.endswith("." + domain)
 
 def classify_type(title, url, snippet):
     text = plain(f"{title} {snippet}")
@@ -84,8 +91,6 @@ def classify_type(title, url, snippet):
     path = (urlsplit(url).path or "").lower()
     if "facebook.com/groups/" in (url or "").lower() and "/posts/" not in path:
         return "job_group"
-    # Agregadores/editoriais de terceiros não viram portais oficiais nem vagas individuais
-    # apenas por usarem expressões genéricas como "vagas abertas" no título.
     if host == "hpg.com.br" or host.endswith(".hpg.com.br"):
         return "generic_page"
     news_cues = (
@@ -95,10 +100,7 @@ def classify_type(title, url, snippet):
     )
     if any(cue in text for cue in news_cues):
         return "news"
-    # Portal institucional exige domínio oficial ou identificação oficial inequívoca.
-    if host == "gov.br" or host.endswith(".gov.br"):
-        return "institutional_portal"
-    if _official_state_host(host):
+    if host == "gov.br" or host.endswith(".gov.br") or _official_state_host(host):
         return "institutional_portal"
     if any(x in text for x in (
         "secretaria de desenvolvimento profissional e empreendedorismo",
@@ -129,6 +131,8 @@ def geographic_scope(title, url, snippet, kind):
         return "national"
     if _official_state_host(host) or _text_state(text):
         return "state"
+    if any(_is_host_or_subdomain(host, domain) for domain in NATIONAL_JOB_PLATFORMS):
+        return "national"
     if any(x in text for x in (
         "sistema nacional de emprego", "em todo o pais", "todo o territorio nacional",
         "vagas no seu municipio", "rede nacional",
@@ -141,7 +145,6 @@ def geographic_scope(title, url, snippet, kind):
     return "unknown"
 
 def _explicit_other_ufs(text, target_state):
-    """UFs ligadas a uma localidade explícita; ignora siglas soltas no texto."""
     found = set()
     patterns = (
         rf"\b[\wÀ-ÿ][\wÀ-ÿ .'-]{{1,55}}?\s*(?:/|,|-)\s*({UF_PATTERN})\b",
@@ -154,25 +157,30 @@ def _explicit_other_ufs(text, target_state):
                 found.add(uf)
     normalized = plain(text)
     for uf, name in UF_NAMES.items():
-        if uf == target_state.upper():
-            continue
-        if re.search(rf"\b(?:em|no estado de|para|na cidade de)\s+{re.escape(name)}\b", normalized):
+        if uf != target_state.upper() and re.search(rf"\b(?:em|no estado de|para|na cidade de)\s+{re.escape(name)}\b", normalized):
             found.add(uf)
     return found
 
 def location_signal(text, municipality_name, target_state, *, kind="generic_page",
                     geographic_scope_value="unknown", source_state=None):
-    """Avalia localização sem confundir abrangência da fonte com local de cada vaga."""
+    """Avalia localidade; em grupos, não confunde posts de membros com sede do grupo."""
     normalized = plain(text)
     city = plain(municipality_name)
     state = target_state.upper()
     has_target_city = bool(city and re.search(rf"\b{re.escape(city)}\b", normalized))
     has_target_state = bool(
-        re.search(rf"\b{re.escape(plain(UF_NAMES.get(state, state)))}\b", normalized)
+        re.search(rf"\b(?:estado de )?{re.escape(plain(UF_NAMES.get(state, state)))}\b", normalized)
         or re.search(rf"(?:[,/ -]){state}\b", text, re.I)
     )
+    if kind == "job_group":
+        if has_target_city or has_target_state:
+            return "consistent"
+        other_ufs = _explicit_other_ufs(text, state)
+        return "mismatch" if other_ufs else "not_confirmed"
     if geographic_scope_value == "national":
-        return "consistent" if has_target_city else "not_confirmed"
+        return "not_confirmed" if kind == "generic_page" else (
+            "consistent" if has_target_city else "not_confirmed"
+        )
     if geographic_scope_value == "state" and source_state:
         return "consistent" if source_state.upper() == state else "mismatch"
     other_ufs = _explicit_other_ufs(text, state)
@@ -201,21 +209,30 @@ def assess_discovery(result, *, municipality_name, state, today=None, stale_afte
     scope = geographic_scope(title, url, snippet, kind)
     host = (urlsplit(url).hostname or "").lower()
     source_state = _official_state_host(host) or _text_state(text)
-    location = location_signal(
-        text, municipality_name, state, kind=kind,
-        geographic_scope_value=scope, source_state=source_state,
-    )
+    location_text = title if kind == "job_group" else text
+    location = location_signal(location_text, municipality_name, state, kind=kind,
+                               geographic_scope_value=scope, source_state=source_state)
     published = extract_publication_date(text)
     month_hint = extract_publication_month(url) if published is None else None
     reference = today or date.today()
-    if published is None:
-        date_status = "unknown"
-    elif published > reference + timedelta(days=1):
-        date_status = "invalid_future"
-    elif published < reference - timedelta(days=stale_after_days):
-        date_status = "stale"
+    if published is not None:
+        if published > reference + timedelta(days=1):
+            date_status = "invalid_future"
+        elif published < reference - timedelta(days=stale_after_days):
+            date_status = "stale"
+        else:
+            date_status = "recent"
+    elif month_hint:
+        month_start, month_end = _month_bounds(month_hint["year"], month_hint["month"])
+        cutoff = reference - timedelta(days=stale_after_days)
+        if month_end < cutoff:
+            date_status = "stale"
+        elif month_start > reference + timedelta(days=1):
+            date_status = "invalid_future"
+        else:
+            date_status = "unknown"
     else:
-        date_status = "recent"
+        date_status = "unknown"
     flags = []
     if location == "mismatch":
         flags.append("possible_wrong_location")
