@@ -26,6 +26,7 @@ from app.models import (
     SourceCreate,
 )
 from app.scoring import score_candidate
+from app.discovery_quality import assess_extraction_eligibility
 
 
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
@@ -931,12 +932,28 @@ def list_discovery_history(discovery_result_id: int, limit: int = 100):
 # ---------------------------------------------------------------------------
 
 
+def _extraction_eligibility_for_row(row):
+    """Avalia uma descoberta sem gravar sinais ou alterar o registro bruto."""
+    discovery = dict(row)
+    result_json = discovery.pop("result_json", "{}")
+    discovery["result"] = _json_load(
+        result_json,
+        context=f"descoberta ID {discovery.get('id', 'desconhecida')}",
+    )
+    return assess_extraction_eligibility(discovery)
+
+
 def enqueue_extraction(
     discovery_result_id: int,
     *,
     max_attempts: int = 5,
 ):
-    """Enfileira uma descoberta existente; chamadas repetidas são idempotentes."""
+    """Enfileira uma descoberta elegível; chamadas repetidas são idempotentes.
+
+    A chamada explícita não é um atalho para ignorar os filtros: páginas
+    genéricas, notícias, grupos sociais, vagas antigas e localidades ambíguas
+    precisam permanecer fora da leitura automática.
+    """
     _positive_integer(discovery_result_id, "discovery_result_id")
     _positive_integer(max_attempts, "max_attempts", maximum=100)
     now = utc_now()
@@ -944,7 +961,11 @@ def enqueue_extraction(
     with db_session(immediate=True) as conn:
         exists = execute(
             conn,
-            "SELECT id, category FROM discovery_results WHERE id = ?",
+            """
+            SELECT id, municipality_name, state, category, normalized_url,
+                   result_json
+            FROM discovery_results WHERE id = ?
+            """,
             (discovery_result_id,),
         ).fetchone()
         if not exists:
@@ -954,6 +975,13 @@ def enqueue_extraction(
                 "Descobertas de redes sociais ficam em revisão separada e "
                 "não podem entrar na extração automática de páginas."
             )
+        eligibility = _extraction_eligibility_for_row(exists)
+        if not eligibility["eligible"]:
+            reason = "; ".join(eligibility["reasons"])
+            raise ValueError(
+                "Descoberta não elegível para extração automática: " + reason
+            )
+
         execute(
             conn,
             """
@@ -978,41 +1006,85 @@ def enqueue_pending_extractions(
     *,
     max_attempts: int = 5,
 ):
-    """Enfileira descobertas ainda não presentes na fila, em lote limitado."""
+    """Enfileira somente descobertas recentes e elegíveis, com varredura limitada.
+
+    A seleção percorre descobertas vistas mais recentemente primeiro para
+    priorizar resultados recém-atualizados. O limite controla quantas páginas
+    são enfileiradas; a
+    varredura de triagem nunca ultrapassa 5.000 descobertas por execução.
+    """
     limit = _positive_integer(limit, "limit", maximum=5000)
     _positive_integer(max_attempts, "max_attempts", maximum=100)
     now = utc_now()
-    with db_session(immediate=True) as conn:
-        lock_clause = " FOR UPDATE OF d SKIP LOCKED" if DATABASE_URL else ""
-        rows = execute(
-            conn,
-            """
-            SELECT d.id
-            FROM discovery_results d
-            LEFT JOIN extraction_queue q ON q.discovery_result_id = d.id
-            WHERE q.id IS NULL
-              AND d.category NOT LIKE 'social:%'
-            ORDER BY d.id ASC
-            LIMIT ?
-            """ + lock_clause,
-            (limit,),
-        ).fetchall()
-        inserted_count = 0
-        for row in rows:
-            inserted = execute(
+    scan_limit = min(max(limit * 20, 500), 5000)
+    scan_batch_size = 250
+    scanned = 0
+    inserted_count = 0
+    cursor_last_seen = None
+    cursor_id = None
+
+    with db_session(
+        immediate=True,
+        statement_timeout_ms=10_000,
+        lock_timeout_ms=5_000,
+    ) as conn:
+        while inserted_count < limit and scanned < scan_limit:
+            remaining = min(scan_batch_size, scan_limit - scanned)
+            cursor_filter = (
+                " AND (d.last_seen_at < ? OR (d.last_seen_at = ? AND d.id < ?))"
+                if cursor_last_seen is not None else ""
+            )
+            params = (
+                [cursor_last_seen, cursor_last_seen, cursor_id]
+                if cursor_last_seen is not None else []
+            )
+            params.append(remaining)
+            lock_clause = " FOR UPDATE OF d SKIP LOCKED" if DATABASE_URL else ""
+            rows = execute(
                 conn,
                 """
-                INSERT INTO extraction_queue (
-                    discovery_result_id, status, attempts, max_attempts,
-                    available_at, created_at, updated_at
-                ) VALUES (?, 'pending', 0, ?, ?, ?, ?)
-                ON CONFLICT(discovery_result_id) DO NOTHING
-                RETURNING id
-                """,
-                (row["id"], max_attempts, now, now, now),
-            ).fetchone()
-            if inserted:
-                inserted_count += 1
+                SELECT d.id, d.municipality_name, d.state, d.category,
+                       d.normalized_url, d.result_json, d.last_seen_at
+                FROM discovery_results d
+                LEFT JOIN extraction_queue q ON q.discovery_result_id = d.id
+                WHERE q.id IS NULL
+                  AND d.category NOT LIKE 'social:%'
+                """ + cursor_filter + " ORDER BY d.last_seen_at DESC, d.id DESC LIMIT ?" + lock_clause,
+                tuple(params),
+            ).fetchall()
+            if not rows:
+                break
+
+            scanned += len(rows)
+            cursor_last_seen = rows[-1]["last_seen_at"]
+            cursor_id = rows[-1]["id"]
+            for row in rows:
+                try:
+                    eligibility = _extraction_eligibility_for_row(row)
+                except (TypeError, ValueError, KeyError):
+                    # Descoberta malformada permanece armazenada para auditoria,
+                    # mas não é convertida em uma requisição de rede.
+                    continue
+                if not eligibility["eligible"]:
+                    continue
+
+                inserted = execute(
+                    conn,
+                    """
+                    INSERT INTO extraction_queue (
+                        discovery_result_id, status, attempts, max_attempts,
+                        available_at, created_at, updated_at
+                    ) VALUES (?, 'pending', 0, ?, ?, ?, ?)
+                    ON CONFLICT(discovery_result_id) DO NOTHING
+                    RETURNING id
+                    """,
+                    (row["id"], max_attempts, now, now, now),
+                ).fetchone()
+                if inserted:
+                    inserted_count += 1
+                    if inserted_count >= limit:
+                        break
+
     return inserted_count
 
 
@@ -1732,9 +1804,15 @@ def claim_next_candidate_verification(*, lease_seconds: int = 300):
             """
             SELECT q.id, q.extracted_job_id, q.attempts, q.max_attempts,
                    j.extraction_json, j.normalized_url, j.page_url,
-                   j.canonical_url, j.job_url, j.identifier, j.status AS job_status
+                   j.canonical_url, j.job_url, j.identifier,
+                   j.source_name, j.source_url,
+                   d.municipality_name AS discovery_municipality,
+                   d.state AS discovery_state,
+                   d.category AS discovery_category,
+                   j.status AS job_status
             FROM candidate_verification_queue q
             JOIN extracted_jobs j ON j.id = q.extracted_job_id
+            LEFT JOIN discovery_results d ON d.id = j.discovery_result_id
             WHERE q.status = 'pending' AND q.available_at <= ?
               AND j.status = 'complete'
             ORDER BY q.available_at ASC, q.id ASC
@@ -1773,6 +1851,15 @@ def claim_next_candidate_verification(*, lease_seconds: int = 300):
             **dict(updated),
             "extracted_job": extracted_job,
             "normalized_url": row["normalized_url"],
+            "page_url": row["page_url"],
+            "canonical_url": row["canonical_url"],
+            "job_url": row["job_url"],
+            "identifier": row["identifier"],
+            "source_name": row["source_name"],
+            "source_url": row["source_url"],
+            "discovery_municipality": row["discovery_municipality"],
+            "discovery_state": row["discovery_state"],
+            "discovery_category": row["discovery_category"],
         }
 
 
