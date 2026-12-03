@@ -1048,7 +1048,7 @@ def enqueue_pending_extractions(
                 FROM discovery_results d
                 LEFT JOIN extraction_queue q ON q.discovery_result_id = d.id
                 WHERE q.id IS NULL
-                  AND d.category NOT LIKE 'social:%'
+                  AND d.category NOT LIKE 'social:%%'
                 """ + cursor_filter + " ORDER BY d.last_seen_at DESC, d.id DESC LIMIT ?" + lock_clause,
                 tuple(params),
             ).fetchall()
