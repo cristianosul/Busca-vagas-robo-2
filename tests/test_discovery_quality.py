@@ -129,3 +129,103 @@ def test_last_seen_never_used_as_publication_date():
 def test_all_results_stay_in_review():
     result = q("Vaga em Recife", "https://example.com/vaga", "Contratando para Recife, PE.")
     assert result["decision"] == "review"
+
+
+def extraction_discovery(title, url, snippet, *, category="job_search", city="Caxias do Sul", uf="RS"):
+    from app.discovery_quality import assess_extraction_eligibility
+
+    return assess_extraction_eligibility({
+        "category": category,
+        "municipality_name": city,
+        "state": uf,
+        "normalized_url": url,
+        "result": {"title": title, "url": url, "snippet": snippet},
+    }, today=TODAY)
+
+
+def test_extraction_gate_allows_recent_individual_https_vacancy():
+    result = extraction_discovery(
+        "Contratando Auxiliar administrativo",
+        "https://empresa.example/vagas/123",
+        "Vaga para auxiliar administrativo em Caxias do Sul, RS. Envie seu currículo.",
+    )
+    assert result["eligible"] is True
+    assert result["assessment"]["result_type"] == "individual_vacancy"
+
+
+def test_extraction_gate_blocks_news_and_generic_aggregator_pages():
+    news = extraction_discovery(
+        "Notícia: mais de 300 vagas de emprego no estado",
+        "https://news.example/noticia/vagas",
+        "Reportagem sobre oportunidades divulgadas por agências.",
+    )
+    generic = extraction_discovery(
+        "Busca grátis de vagas de emprego | Indeed",
+        "https://www.indeed.com/",
+        "Consulte vagas em várias cidades do Brasil.",
+    )
+    assert news["eligible"] is False
+    assert generic["eligible"] is False
+    assert any("news" in reason for reason in news["reasons"])
+    assert any("generic_page" in reason for reason in generic["reasons"])
+
+
+def test_extraction_gate_blocks_social_platform_even_for_a_single_post():
+    result = extraction_discovery(
+        "Contratando auxiliar administrativo",
+        "https://www.facebook.com/groups/x/posts/123",
+        "Vaga para auxiliar em Caxias do Sul, RS.",
+    )
+    assert result["eligible"] is False
+    assert "redes sociais" in result["reasons"][0]
+
+
+def test_extraction_gate_blocks_wrong_or_mixed_location():
+    wrong = extraction_discovery(
+        "Contratando vendedor",
+        "https://empresa.example/vagas/123",
+        "Vaga para vendedor em Piracicaba/SP.",
+    )
+    mixed = extraction_discovery(
+        "Contratando vendedor",
+        "https://empresa.example/vagas/124",
+        "Vaga em Caxias do Sul/RS e Piracicaba/SP.",
+    )
+    assert wrong["eligible"] is False
+    assert mixed["eligible"] is False
+
+
+def test_extraction_gate_blocks_stale_and_future_publication_dates():
+    stale = extraction_discovery(
+        "Contratando auxiliar",
+        "https://empresa.example/vagas/old",
+        "Vaga em Caxias do Sul/RS. Publicado em 10/01/2025.",
+    )
+    future = extraction_discovery(
+        "Contratando auxiliar",
+        "https://empresa.example/vagas/future",
+        "Vaga em Caxias do Sul/RS. Publicado em 10/01/2027.",
+    )
+    assert stale["eligible"] is False
+    assert future["eligible"] is False
+
+
+def test_extraction_gate_allows_unknown_location_and_date_for_page_level_review():
+    result = extraction_discovery(
+        "Contratando auxiliar administrativo",
+        "https://empresa.example/vagas/sem-local",
+        "Envie seu currículo. Requisitos: ensino médio completo.",
+    )
+    assert result["eligible"] is True
+    assert result["assessment"]["location_status"] == "not_confirmed"
+    assert result["assessment"]["date_status"] == "unknown"
+
+
+def test_extraction_gate_blocks_non_https_urls():
+    result = extraction_discovery(
+        "Contratando auxiliar",
+        "http://empresa.example/vagas/123",
+        "Vaga em Caxias do Sul/RS.",
+    )
+    assert result["eligible"] is False
+    assert "HTTPS" in result["reasons"][0]
