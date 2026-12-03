@@ -919,7 +919,6 @@ def test_postgres_saves_discovery_result(postgres_database):
 
     rows = repository.list_discovery_results(municipality_code="4305108")
     assert len(rows) == 1
-    assert rows[0]["result"]["title"] == "Auxiliar administrativo"
     assert rows[0]["result"]["title"] == "Contratando Auxiliar administrativo - Caxias do Sul/RS"
 
 
