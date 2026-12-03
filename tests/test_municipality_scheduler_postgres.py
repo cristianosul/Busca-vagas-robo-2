@@ -902,7 +902,11 @@ def save_result(
         category=category,
         query=query,
         normalized_url=url,
-        result=payload or {"title": "Auxiliar administrativo"},
+        result=payload or {
+            "title": "Contratando Auxiliar administrativo - Caxias do Sul/RS",
+            "url": url,
+            "snippet": "Vaga para auxiliar administrativo em Caxias do Sul, RS. Envie seu currículo e confira os requisitos.",
+        },
     )
 
 
