@@ -93,6 +93,9 @@ def classify_type(title, url, snippet):
         return "job_group"
     if host == "hpg.com.br" or host.endswith(".hpg.com.br"):
         return "generic_page"
+    if any(_is_host_or_subdomain(host, domain) for domain in NATIONAL_JOB_PLATFORMS):
+        if path in {"", "/"} or path.startswith(("/search", "/jobs", "/empregos")):
+            return "generic_page"
     news_cues = (
         "noticia", "reportagem", "jornal", "saiba como", "segundo a",
         "mil vagas", "mil oportunidades", "mais de ", "materia publicada",
@@ -265,4 +268,137 @@ def assess_discovery(result, *, municipality_name, state, today=None, stale_afte
         "flags": flags,
         "decision": "review",
         "note": "Sinal auxiliar; exige verificação da página original e revisão humana.",
+    }
+
+
+SOCIAL_HOSTS = (
+    "facebook.com",
+    "fb.com",
+    "instagram.com",
+    "threads.net",
+    "tiktok.com",
+    "linkedin.com",
+    "x.com",
+    "twitter.com",
+    "youtube.com",
+    "youtu.be",
+    "pinterest.com",
+    "telegram.me",
+    "t.me",
+    "whatsapp.com",
+    "wa.me",
+)
+
+
+def _is_social_host(host):
+    host = (host or "").lower().rstrip(".")
+    return any(host == domain or host.endswith("." + domain) for domain in SOCIAL_HOSTS)
+
+
+def assess_extraction_eligibility(
+    discovery,
+    *,
+    today=None,
+    stale_after_days=45,
+):
+    """Decide se uma descoberta pode entrar na leitura automática de página.
+
+    A regra é deliberadamente conservadora: somente páginas HTTPS classificadas
+    como vaga individual podem entrar. Grupos/redes sociais, notícias, portais,
+    agências e páginas genéricas ficam fora. Sinais de localidade incompatível,
+    conteúdo misto, data vencida ou data futura também bloqueiam a extração.
+    Localidade/data não confirmadas não bloqueiam: a página original pode
+    trazer esses dados, que continuarão sem verificação até a triagem humana.
+    """
+    from urllib.parse import urlsplit
+
+    if not isinstance(discovery, dict):
+        return {
+            "eligible": False,
+            "reasons": ["registro de descoberta inválido"],
+            "assessment": None,
+        }
+
+    category = discovery.get("category")
+    if isinstance(category, str) and category.strip().lower().startswith("social:"):
+        return {
+            "eligible": False,
+            "reasons": ["descoberta de rede social fica em revisão separada"],
+            "assessment": None,
+        }
+
+    result = discovery.get("result")
+    if not isinstance(result, dict):
+        result = {}
+    url = result.get("url")
+    if not isinstance(url, str) or not url.strip():
+        url = discovery.get("normalized_url")
+    if not isinstance(url, str) or not url.strip():
+        return {
+            "eligible": False,
+            "reasons": ["URL original ausente"],
+            "assessment": None,
+        }
+
+    try:
+        parsed = urlsplit(url.strip())
+        host = parsed.hostname or ""
+    except ValueError:
+        return {
+            "eligible": False,
+            "reasons": ["URL original inválida"],
+            "assessment": None,
+        }
+
+    if parsed.scheme.lower() != "https" or not host or parsed.username or parsed.password:
+        return {
+            "eligible": False,
+            "reasons": ["a extração automática exige URL HTTPS pública sem credenciais"],
+            "assessment": None,
+        }
+    if _is_social_host(host):
+        return {
+            "eligible": False,
+            "reasons": ["páginas de redes sociais não entram na leitura automática"],
+            "assessment": None,
+        }
+
+    municipality_name = discovery.get("municipality_name")
+    state = discovery.get("state")
+    if not isinstance(municipality_name, str) or not municipality_name.strip():
+        return {
+            "eligible": False,
+            "reasons": ["município da pesquisa ausente"],
+            "assessment": None,
+        }
+    if not isinstance(state, str) or not re.fullmatch(r"[A-Za-z]{2}", state):
+        return {
+            "eligible": False,
+            "reasons": ["UF da pesquisa inválida"],
+            "assessment": None,
+        }
+
+    # A URL persistida é a identidade canônica. Mantemos result.url se houver
+    # um endereço explícito do provedor; o fallback cobre resultados antigos.
+    result_for_assessment = dict(result)
+    result_for_assessment["url"] = url.strip()
+    assessment = assess_discovery(
+        result_for_assessment,
+        municipality_name=municipality_name,
+        state=state,
+        today=today,
+        stale_after_days=stale_after_days,
+    )
+    reasons = []
+    if assessment["result_type"] != "individual_vacancy":
+        reasons.append(f"tipo de resultado não é vaga individual: {assessment['result_type']}")
+    if assessment["location_status"] in {"mismatch", "mixed"}:
+        reasons.append(f"localidade incompatível ou ambígua: {assessment['location_status']}")
+    if assessment["date_status"] in {"stale", "invalid_future"}:
+        reasons.append(f"data antiga ou futura: {assessment['date_status']}")
+
+    return {
+        "eligible": not reasons,
+        "reasons": reasons,
+        "assessment": assessment,
     }
