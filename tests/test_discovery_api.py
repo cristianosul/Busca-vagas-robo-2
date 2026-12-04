@@ -334,3 +334,54 @@ def test_saved_discoveries_endpoint_filters_and_returns_raw_results(
         "limit": 25,
     }
 
+
+
+def test_official_vacancy_listings_endpoint_requires_admin_token(
+    discovery_client,
+    monkeypatch,
+):
+    monkeypatch.delenv("SOURCE_ADMIN_TOKEN", raising=False)
+    response = discovery_client.get("/admin/official-vacancy-listings")
+    assert response.status_code == 503
+
+
+def test_official_vacancy_listings_endpoint_filters_and_never_publishes(
+    discovery_client,
+    discovery_admin_headers,
+    monkeypatch,
+):
+    sample = [{
+        "id": 7,
+        "source_key": "a" * 64,
+        "municipality_name": "Recife",
+        "state": "PE",
+        "title": "Auxiliar administrativo",
+        "quantity": 2,
+        "status": "review",
+        "payload": {"source_name": "SINE / Agência pública de emprego"},
+    }]
+    captured = {}
+
+    def fake_list(**kwargs):
+        captured.update(kwargs)
+        return sample
+
+    monkeypatch.setattr(main, "list_official_vacancy_listings", fake_list)
+    response = discovery_client.get(
+        "/admin/official-vacancy-listings?state=pe&municipality_name=Recife&status=review&limit=25",
+        headers=discovery_admin_headers,
+    )
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["total"] == 1
+    assert data["results"][0]["title"] == "Auxiliar administrativo"
+    assert data["candidate_creation"] is False
+    assert data["automatic_approval"] is False
+    assert data["publishing_enabled"] is False
+    assert captured == {
+        "state": "pe",
+        "municipality_name": "Recife",
+        "status": "review",
+        "limit": 25,
+    }
