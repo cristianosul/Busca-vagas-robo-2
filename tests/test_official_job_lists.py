@@ -321,3 +321,26 @@ def test_pdf_layout_lines_preserve_empty_columns():
     assert parsed[0].salary is None
     assert parsed[0].education == "ENSINO MÉDIO"
     assert parsed[0].experience == "6 MESES"
+
+
+def test_pdf_table_rows_preserve_merged_municipality_and_skip_totals():
+    from app.official_job_lists import _pdf_tables_to_text
+
+    rows, count = _pdf_tables_to_text([[ [
+        ["Municípios", "Vagas", "Descrição", "Local de Trabalho", "Contrato", "Salário", "Escolaridade", "Experiência"],
+        ["BEZERROS", "2", "AGENTE DE COLETA DE LIXO", "BEZERROS", "PERMANENTE", "SALÁRIO NÃO INFORMADO", "FUNDAMENTAL INCOMPLETO", "1 MÊS"],
+        [None, "1", "AUXILIAR DE LIMPEZA", "BEZERROS", "PERMANENTE", "R$ 1.700,00", "FUNDAMENTAL COMPLETO", "6 MESES"],
+        ["TOTAL", None, None, None, None, None, None, "3"],
+    ] ]])
+
+    parsed = parse_official_vacancy_text(
+        rows,
+        source_url=SOURCE_URL,
+        document_url=PDF_URL,
+        state="PE",
+        today=date(2026, 12, 3),
+    )
+    assert count == 2
+    assert len(parsed) == 2
+    assert [item.municipality_name for item in parsed] == ["Bezerros", "Bezerros"]
+    assert [item.quantity for item in parsed] == [2, 1]
