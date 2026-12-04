@@ -1,0 +1,390 @@
+"""Worker manual para listas públicas oficiais de vagas em PDF.
+
+A pesquisa de descobertas já ocorreu no worker municipal. Este módulo localiza
+links PDF em páginas governamentais HTTPS, consulta somente páginas permitidas
+por robots.txt, extrai linhas tabulares e persiste registros separados das
+candidatas. Não acessa redes sociais e não cria candidatas.
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass, field
+from datetime import date, datetime, timezone
+from html.parser import HTMLParser
+import logging
+import os
+import re
+from urllib.parse import urljoin, urlsplit
+
+from app.job_page_fetcher import fetch_job_page, fetch_job_pdf
+from app.discovery_quality import UF_NAMES
+from app.national_discovery import load_brazilian_municipalities
+from app.official_job_lists import (
+    listing_key,
+    official_source_host,
+    parse_official_vacancy_pdf,
+)
+from app.repository import connect, execute, init_db, save_official_vacancy_listing
+
+logger = logging.getLogger("official_list_worker")
+
+DEFAULT_SOURCE_LIMIT = 5
+DEFAULT_MAX_DOCUMENTS_PER_SOURCE = 2
+DEFAULT_STALE_AFTER_DAYS = 14
+MAX_DISCOVERY_SCAN = 2500
+
+
+@dataclass
+class WorkerSummary:
+    sources_scanned: int = 0
+    sources_eligible: int = 0
+    documents_found: int = 0
+    documents_processed: int = 0
+    listings_saved: int = 0
+    listings_stale: int = 0
+    listings_location_mismatch: int = 0
+    failed: int = 0
+    errors: list[str] = field(default_factory=list)
+
+
+class _AnchorParser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.items: list[tuple[str, str]] = []
+        self._href: str | None = None
+        self._parts: list[str] = []
+        self._attributes: list[str] = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag.lower() != "a":
+            return
+        if self._href is not None:
+            self._finish()
+        values = {key.lower(): value or "" for key, value in attrs}
+        self._href = values.get("href") or None
+        self._parts = []
+        self._attributes = [
+            values.get("title", ""),
+            values.get("aria-label", ""),
+            values.get("download", ""),
+        ]
+
+    def handle_data(self, data):
+        if self._href is not None and data.strip():
+            self._parts.append(data.strip())
+
+    def handle_endtag(self, tag):
+        if tag.lower() == "a" and self._href is not None:
+            self._finish()
+
+    def close(self):
+        super().close()
+        if self._href is not None:
+            self._finish()
+
+    def _finish(self):
+        label = " ".join([*self._attributes, *self._parts])
+        if self._href:
+            self.items.append((self._href, label[:500]))
+        self._href = None
+        self._parts = []
+        self._attributes = []
+
+
+def _is_official_list_discovery(source: dict) -> bool:
+    if not isinstance(source, dict):
+        return False
+    category = source.get("category")
+    if isinstance(category, str) and category.lower().startswith("social:"):
+        return False
+    url = source.get("normalized_url")
+    if not isinstance(url, str) or not official_source_host(url):
+        return False
+    result = source.get("result") if isinstance(source.get("result"), dict) else {}
+    text = " ".join(str(result.get(key) or "") for key in ("title", "snippet"))
+    folded = _fold(text)
+    state = str(source.get("state") or "").upper()
+    if state not in UF_NAMES:
+        return False
+    host = official_source_host(url) or ""
+    city = _fold(str(source.get("municipality_name") or ""))
+    state_name = _fold(UF_NAMES[state])
+    has_state_context = (
+        state.lower() in host.split(".")
+        or state_name in folded
+        or bool(city and city in folded)
+    )
+    has_vacancy_terms = any(term in folded for term in ("vaga", "vagas", "oportunidade", "emprego"))
+    strong_list_cues = (
+        "quadro de vagas",
+        "lista de vagas",
+        "listas de vagas",
+        "vagas de emprego fgtas",
+        "fgtas/sine",
+        "listas sao atualizadas diariamente",
+        "listas atualizadas diariamente",
+        "vagas atualizadas diariamente",
+        "vagas por municipio",
+        "painel de vagas",
+        "baixar a lista de vagas",
+        "download das vagas",
+    )
+    has_fgtas_sine_signal = "fgtas" in folded and "sine" in folded
+    return has_state_context and has_vacancy_terms and (
+        any(cue in folded for cue in strong_list_cues)
+        or has_fgtas_sine_signal
+    )
+
+
+def _fold(value: str) -> str:
+    import unicodedata
+    normalized = unicodedata.normalize("NFKD", str(value).casefold())
+    return "".join(char for char in normalized if not unicodedata.combining(char))
+
+
+def _pdf_links(html: str, page_url: str) -> list[tuple[str, str]]:
+    parser = _AnchorParser()
+    parser.feed(html)
+    parser.close()
+    source_host = official_source_host(page_url)
+    found = []
+    seen = set()
+    for href, label in parser.items:
+        try:
+            url = urljoin(page_url, href.strip())
+            parsed = urlsplit(url)
+            host = official_source_host(url)
+        except (TypeError, ValueError):
+            continue
+        if not host or not source_host:
+            continue
+        # O documento precisa estar em domínio governamental HTTPS; não seguimos
+        # links para encurtadores, armazenamento privado ou domínios comerciais.
+        if not (
+            host == source_host
+            or host.endswith("." + source_host)
+            or source_host.endswith("." + host)
+        ) and not (host.endswith(".gov.br") and source_host.endswith(".gov.br")):
+            continue
+        path = (parsed.path or "").lower()
+        label_folded = _fold(label)
+        if not path.endswith(".pdf") and not any(
+            term in label_folded for term in ("quadro de vagas", "lista de vagas", "vagas do dia")
+        ):
+            continue
+        normalized = url.split("#", 1)[0]
+        if normalized not in seen:
+            seen.add(normalized)
+            found.append((normalized, label))
+    return found
+
+
+def _date_hint(value: str) -> date:
+    match = re.search(r"(?<!\d)(\d{2})[._/-](\d{2})[._/-](20\d{2})(?!\d)", value)
+    if match:
+        try:
+            return date(int(match.group(3)), int(match.group(2)), int(match.group(1)))
+        except ValueError:
+            pass
+    match = re.search(r"(?<!\d)(20\d{2})[._/-](\d{2})[._/-](\d{2})(?!\d)", value)
+    if match:
+        try:
+            return date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
+        except ValueError:
+            pass
+    return date.min
+
+
+def _load_discoveries(scan_limit: int) -> list[dict]:
+    with connect() as conn:
+        rows = execute(
+            conn,
+            """
+            SELECT id, municipality_code, municipality_name, state, category,
+                   query, normalized_url, result_json, last_seen_at
+            FROM discovery_results
+            WHERE category NOT LIKE 'social:%%'
+            ORDER BY last_seen_at DESC, id DESC
+            LIMIT ?
+            """,
+            (scan_limit,),
+        ).fetchall()
+    results = []
+    seen_urls = set()
+    for row in rows:
+        item = dict(row)
+        url = item.get("normalized_url")
+        if not isinstance(url, str) or url in seen_urls:
+            continue
+        seen_urls.add(url)
+        import json
+        try:
+            item["result"] = json.loads(item.pop("result_json") or "{}")
+        except (TypeError, ValueError):
+            continue
+        results.append(item)
+    return results
+
+
+def _source_documents(source: dict, *, max_documents: int) -> list[tuple[str, str]]:
+    source_url = source["normalized_url"]
+    path = (urlsplit(source_url).path or "").lower()
+    if path.endswith(".pdf"):
+        return [(source_url, source.get("result", {}).get("title", "PDF oficial"))]
+    page = fetch_job_page(source_url)
+    links = _pdf_links(page.html, page.final_url)
+    links.sort(key=lambda item: _date_hint(item[0] + " " + item[1]), reverse=True)
+    return links[:max_documents]
+
+
+def _municipalities_by_state() -> dict[str, set[str]]:
+    """Índice local do IBGE para impedir atribuição de UF por suposição."""
+    index: dict[str, set[str]] = {}
+    for municipality in load_brazilian_municipalities():
+        key = _fold(municipality.name)
+        index.setdefault(key, set()).add(municipality.state.upper())
+    return index
+
+
+def run_worker(
+    *,
+    source_limit: int = DEFAULT_SOURCE_LIMIT,
+    max_documents_per_source: int = DEFAULT_MAX_DOCUMENTS_PER_SOURCE,
+    stale_after_days: int = DEFAULT_STALE_AFTER_DAYS,
+) -> WorkerSummary:
+    for value, name, maximum in (
+        (source_limit, "source_limit", 100),
+        (max_documents_per_source, "max_documents_per_source", 10),
+        (stale_after_days, "stale_after_days", 365),
+    ):
+        if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= maximum:
+            raise ValueError(f"{name} deve ser inteiro entre 1 e {maximum}.")
+    if str(os.getenv("PUBLISHING_ENABLED", "false")).strip().lower() in {"1", "true", "yes", "on"}:
+        raise RuntimeError("Worker interrompido: PUBLISHING_ENABLED deve permanecer false.")
+
+    init_db()
+    summary = WorkerSummary()
+    discoveries = _load_discoveries(min(MAX_DISCOVERY_SCAN, max(source_limit * 50, 100)))
+    municipality_index = _municipalities_by_state()
+    for source in discoveries:
+        if summary.sources_eligible >= source_limit:
+            break
+        summary.sources_scanned += 1
+        if not _is_official_list_discovery(source):
+            continue
+        summary.sources_eligible += 1
+        source_url = source["normalized_url"]
+        state = str(source.get("state") or "").upper()
+        if not re.fullmatch(r"[A-Z]{2}", state):
+            summary.failed += 1
+            summary.errors.append(f"Descoberta {source.get('id')}: UF ausente ou inválida.")
+            continue
+        try:
+            documents = _source_documents(source, max_documents=max_documents_per_source)
+            summary.documents_found += len(documents)
+        except Exception as exc:
+            summary.failed += 1
+            message = f"Fonte {source_url}: {str(exc)[:300]}"
+            summary.errors.append(message)
+            logger.warning("%s", message)
+            continue
+
+        for document_url, _label in documents:
+            try:
+                fetched = fetch_job_pdf(document_url)
+                listings = parse_official_vacancy_pdf(
+                    fetched.content,
+                    source_url=source_url,
+                    document_url=fetched.final_url,
+                    state=state,
+                    source_name=(
+                        source.get("result", {}).get("title")
+                        if isinstance(source.get("result"), dict)
+                        else None
+                    ) or (urlsplit(source_url).hostname or "Fonte oficial"),
+                    stale_after_days=stale_after_days,
+                )
+                summary.documents_processed += 1
+                for listing in listings:
+                    valid_states = municipality_index.get(_fold(listing.municipality_name), set())
+                    if state not in valid_states:
+                        summary.listings_location_mismatch += 1
+                        logger.warning(
+                            "Linha ignorada: município %s não foi confirmado na UF %s pelo catálogo IBGE.",
+                            listing.municipality_name,
+                            state,
+                        )
+                        continue
+                    saved = save_official_vacancy_listing(
+                        listing,
+                        source_key=listing_key(listing),
+                    )
+                    summary.listings_saved += 1
+                    if listing.status == "stale":
+                        summary.listings_stale += 1
+                logger.info(
+                    "Lista oficial processada: fonte=%s, linhas=%d, data=%s",
+                    source_url,
+                    len(listings),
+                    listings[0].publication_date if listings else "não identificada",
+                )
+            except Exception as exc:
+                summary.failed += 1
+                message = f"Documento {document_url}: {str(exc)[:300]}"
+                summary.errors.append(message)
+                logger.warning("%s", message)
+
+    logger.info(
+        "Listas oficiais: fontes_analisadas=%d elegíveis=%d documentos=%d "
+        "processados=%d registros_salvos=%d antigos=%d falhas=%d",
+        summary.sources_scanned, summary.sources_eligible, summary.documents_found,
+        summary.documents_processed, summary.listings_saved,
+        summary.listings_stale, summary.failed,
+    )
+    logger.info("Candidatas criadas: 0 | Aprovação automática: DESATIVADA | Publicação: DESATIVADA")
+    return summary
+
+
+def _build_parser():
+    parser = argparse.ArgumentParser(
+        description="Extrai linhas de listas públicas oficiais de vagas sem criar candidatas."
+    )
+    parser.add_argument("--source-limit", type=int, default=DEFAULT_SOURCE_LIMIT)
+    parser.add_argument("--max-documents-per-source", type=int, default=DEFAULT_MAX_DOCUMENTS_PER_SOURCE)
+    parser.add_argument("--stale-after-days", type=int, default=DEFAULT_STALE_AFTER_DAYS)
+    parser.add_argument("--log-level", default="INFO")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    level = getattr(logging, str(args.log_level).upper(), None)
+    if not isinstance(level, int):
+        parser.error("--log-level inválido.")
+    logging.basicConfig(level=level, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    try:
+        summary = run_worker(
+            source_limit=args.source_limit,
+            max_documents_per_source=args.max_documents_per_source,
+            stale_after_days=args.stale_after_days,
+        )
+    except (ValueError, RuntimeError) as exc:
+        logger.error("Worker não executado: %s", exc)
+        return 2
+    print(
+        "RESUMO DAS LISTAS OFICIAIS: "
+        f"fontes={summary.sources_eligible}, documentos={summary.documents_processed}, "
+        f"registros={summary.listings_saved}, antigos={summary.listings_stale}, "
+        f"localidade_incompativel={summary.listings_location_mismatch}, "
+        f"falhas={summary.failed}"
+    )
+    print("Candidatas criadas: 0")
+    print("Aprovação automática: DESATIVADA")
+    print("Publicação automática: DESATIVADA")
+    return 1 if summary.failed else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
