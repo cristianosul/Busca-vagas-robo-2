@@ -1,0 +1,80 @@
+name: Coleta nacional controlada — Robô 2
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Etapa da coleta nacional
+        required: true
+        type: choice
+        options:
+          - pilot
+          - register_all
+          - run_next
+        default: pilot
+      max_municipalities:
+        description: Máximo de municípios nesta execução (1 a 20)
+        required: true
+        type: choice
+        options:
+          - "5"
+          - "10"
+          - "15"
+          - "20"
+        default: "5"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: robo2-national-collection
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    name: Coleta nacional limitada
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
+      PUBLISHING_ENABLED: "false"
+      PYTHONUNBUFFERED: "1"
+
+    steps:
+      - name: Baixar repositório
+        uses: actions/checkout@v4
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Instalar dependências
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Validar configuração sem exibir segredos
+        run: |
+          test -n "$DATABASE_URL" || (echo "DATABASE_URL não configurada" && exit 1)
+          test "$PUBLISHING_ENABLED" = "false"
+          if [ "${{ inputs.operation }}" != "register_all" ]; then
+            test -n "$TAVILY_API_KEY" || (echo "TAVILY_API_KEY não configurada" && exit 1)
+          fi
+
+      - name: Piloto de cinco regiões
+        if: ${{ inputs.operation == 'pilot' }}
+        run: python -m app.municipality_pilot
+
+      - name: Registrar os 5.571 municípios
+        if: ${{ inputs.operation == 'register_all' }}
+        run: python -m app.national_collection --register-all
+
+      - name: Pesquisar próximo lote pendente
+        if: ${{ inputs.operation == 'run_next' }}
+        run: |
+          python -m app.national_collection \
+            --run-next \
+            --max-municipalities "${{ inputs.max_municipalities }}" \
+            --limit-per-query 3
