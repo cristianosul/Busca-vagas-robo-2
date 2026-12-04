@@ -1081,3 +1081,42 @@ def test_postgres_concurrent_duplicate_saves_return_same_id(postgres_database):
 
     assert len(identifiers) == 1
     assert len(rows) == 1
+
+
+def test_postgres_official_vacancy_listings_are_idempotent_and_separate(
+    postgres_database,
+):
+    from datetime import date
+
+    from app.official_job_lists import listing_key, parse_official_vacancy_text
+
+    source_url = "https://www.sedepe.pe.gov.br/vaga-de-emprego"
+    document_url = "https://www.sedepe.pe.gov.br/documentos/02_12_2026.pdf"
+    listings = parse_official_vacancy_text(
+        """
+        Município | Quantidade | Cargo | Contrato | Salário | Escolaridade | Experiência
+        Recife | 2 | Auxiliar administrativo | CLT | R$ 1.500,00 | Ensino médio | 6 meses
+        """,
+        source_url=source_url,
+        document_url=document_url,
+        state="PE",
+        source_name="SEDEPE",
+        today=date(2026, 12, 3),
+    )
+    assert len(listings) == 1
+
+    first = repository.save_official_vacancy_listing(
+        listings[0], source_key=listing_key(listings[0])
+    )
+    second = repository.save_official_vacancy_listing(
+        listings[0], source_key=listing_key(listings[0])
+    )
+    rows = repository.list_official_vacancy_listings(state="PE")
+
+    assert first["id"] == second["id"]
+    assert len(rows) == 1
+    assert rows[0]["municipality_name"] == "Recife"
+    assert rows[0]["title"] == "Auxiliar administrativo"
+    assert rows[0]["status"] == "review"
+    assert repository.list_candidates() == []
+    assert repository.list_extracted_jobs() == []
