@@ -347,6 +347,58 @@ def _pdf_page_layout_lines(page, inherited_columns=None):
     return rows, columns
 
 
+def _pdf_tables_to_text(tables_by_page: list[list[list[list[str | None]]]]) -> tuple[str, int]:
+    """Converte tabelas PDF de oito colunas em linhas tabuladas estáveis.
+
+    A primeira coluna pode estar mesclada verticalmente pelo município. Nesses
+    casos, preservamos o último município explícito, inclusive entre páginas.
+    Cabeçalhos repetidos e linhas de total são descartados.
+    """
+    normalized_rows = [
+        "Municípios | Vagas | Descrição | Local de Trabalho | Contrato | Salário | Escolaridade | Experiência"
+    ]
+    current_city: str | None = None
+    extracted_count = 0
+
+    for page_tables in tables_by_page:
+        for table in page_tables or []:
+            for raw_row in table or []:
+                if not raw_row or len(raw_row) < 8:
+                    continue
+                cells = [
+                    re.sub(r"\s+", " ", str(value or "")).strip()
+                    for value in raw_row[:8]
+                ]
+                folded_cells = [_fold(value) for value in cells]
+                if (
+                    "municipios" in folded_cells[0]
+                    or "vagas" in folded_cells[1]
+                    or "descricao" in folded_cells[2]
+                ):
+                    continue
+                qty = cells[1]
+                if not re.fullmatch(r"\d{1,4}", qty):
+                    continue
+                title = cells[2]
+                if not title or _fold(title) in {"total", "descricao"}:
+                    continue
+                city_cell = _clean_cell(cells[0])
+                if city_cell:
+                    current_city = city_cell
+                if not current_city:
+                    # Não atribui município apenas com base no local de trabalho.
+                    continue
+                normalized_rows.append(" | ".join([
+                    current_city, qty, title, cells[3], cells[4],
+                    cells[5], cells[6], cells[7],
+                ]))
+                extracted_count += 1
+                if extracted_count > MAX_LISTINGS_PER_DOCUMENT:
+                    raise ValueError("PDF excede o limite de registros por documento.")
+
+    return "\n".join(normalized_rows), extracted_count
+
+
 def parse_official_vacancy_pdf(
     pdf_bytes: bytes,
     *,
@@ -357,7 +409,12 @@ def parse_official_vacancy_pdf(
     today: date | None = None,
     stale_after_days: int = 14,
 ) -> list[OfficialVacancyListing]:
-    """Extrai texto de PDF pesquisável; não aplica OCR em documentos digitalizados."""
+    """Extrai tabelas estruturadas de PDFs oficiais pesquisáveis.
+
+    pdfplumber preserva as células das tabelas, inclusive municípios em células
+    mescladas. A validação de tamanho, páginas, assinatura e texto permanece.
+    OCR não é executado automaticamente.
+    """
     if not isinstance(pdf_bytes, bytes) or not pdf_bytes:
         raise ValueError("Conteúdo PDF ausente.")
     if len(pdf_bytes) > MAX_PDF_BYTES:
@@ -369,6 +426,10 @@ def parse_official_vacancy_pdf(
         from pypdf import PdfReader
     except ImportError as exc:
         raise RuntimeError("Dependência pypdf ausente; instale os requisitos do Robô 2.") from exc
+    try:
+        import pdfplumber
+    except ImportError as exc:
+        raise RuntimeError("Dependência pdfplumber ausente; instale os requisitos do Robô 2.") from exc
 
     reader = PdfReader(io.BytesIO(pdf_bytes), strict=False)
     if reader.is_encrypted:
@@ -376,26 +437,36 @@ def parse_official_vacancy_pdf(
     if len(reader.pages) > MAX_PDF_PAGES:
         raise ValueError(f"PDF excede o limite de {MAX_PDF_PAGES} páginas.")
 
-    chunks: list[str] = []
-    total = 0
-    inherited_columns = None
+    text_parts: list[str] = []
+    total_chars = 0
     for page in reader.pages:
-        try:
-            page_lines, inherited_columns = _pdf_page_layout_lines(
-                page, inherited_columns
-            )
-            page_text = "\n".join(page_lines)
-        except TypeError:  # compatibilidade com versões antigas do pypdf
-            page_text = page.extract_text() or ""
-        total += len(page_text)
-        if total > MAX_EXTRACTED_TEXT_CHARS:
+        page_text = page.extract_text() or ""
+        total_chars += len(page_text)
+        if total_chars > MAX_EXTRACTED_TEXT_CHARS:
             raise ValueError("Texto extraído do PDF excede o limite permitido.")
-        chunks.append(page_text)
-    text = "\n".join(chunks)
-    if not text.strip():
+        text_parts.append(page_text)
+    full_text = "\n".join(text_parts)
+    if not full_text.strip():
         raise ValueError("PDF sem texto pesquisável; OCR não é executado automaticamente.")
+
+    try:
+        with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
+            if len(pdf.pages) > MAX_PDF_PAGES:
+                raise ValueError(f"PDF excede o limite de {MAX_PDF_PAGES} páginas.")
+            tables_by_page = [page.extract_tables() or [] for page in pdf.pages]
+        table_text, extracted_count = _pdf_tables_to_text(tables_by_page)
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError(
+            f"Não foi possível reconstruir as tabelas do PDF: {str(exc)[:200]}"
+        ) from exc
+
+    if not extracted_count:
+        raise ValueError("PDF pesquisável, mas nenhuma linha tabular compatível foi identificada.")
+
     return parse_official_vacancy_text(
-        text,
+        full_text + "\n" + table_text,
         source_url=source_url,
         document_url=document_url,
         state=state,
