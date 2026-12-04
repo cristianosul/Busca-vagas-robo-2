@@ -363,3 +363,88 @@ def test_shared_robots_cache_avoids_duplicate_concurrent_loads(monkeypatch):
 
     assert first is second
     assert calls == ["https://concurrent.example/robots.txt"]
+
+
+def test_fetch_job_pdf_uses_public_url_and_returns_pdf(monkeypatch):
+    from urllib.parse import urlsplit
+    from app import job_page_fetcher as fetcher
+
+    class FakeClient:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    monkeypatch.setattr(fetcher.httpx, "Client", lambda **_kwargs: FakeClient())
+    monkeypatch.setattr(fetcher, "_check_url", lambda url: urlsplit(url))
+    monkeypatch.setattr(fetcher, "_robots_allows", lambda *_args: (True, 1.0))
+    monkeypatch.setattr(
+        fetcher,
+        "_request_once",
+        lambda *_args, **kwargs: (
+            200,
+            {"content-type": "application/pdf"},
+            b"%PDF-1.4 test",
+            "https://sedepe.pe.gov.br/quadro.pdf",
+        ),
+    )
+
+    result = fetcher.fetch_job_pdf("https://sedepe.pe.gov.br/quadro.pdf")
+
+    assert result.content.startswith(b"%PDF-")
+    assert result.content_type == "application/pdf"
+    assert result.robots_checked is True
+    assert result.final_url == "https://sedepe.pe.gov.br/quadro.pdf"
+
+
+def test_fetch_job_pdf_refuses_when_robots_disallows(monkeypatch):
+    from urllib.parse import urlsplit
+    from app import job_page_fetcher as fetcher
+
+    class FakeClient:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    monkeypatch.setattr(fetcher.httpx, "Client", lambda **_kwargs: FakeClient())
+    monkeypatch.setattr(fetcher, "_check_url", lambda url: urlsplit(url))
+    monkeypatch.setattr(fetcher, "_robots_allows", lambda *_args: (False, 1.0))
+    monkeypatch.setattr(
+        fetcher,
+        "_request_once",
+        lambda *_args, **_kwargs: pytest.fail("não deveria baixar o PDF"),
+    )
+
+    with pytest.raises(fetcher.JobPageFetchError) as error:
+        fetcher.fetch_job_pdf("https://sedepe.pe.gov.br/quadro.pdf")
+    assert error.value.code == "robots_disallowed"
+
+
+def test_fetch_job_pdf_rejects_html_disguised_as_pdf(monkeypatch):
+    from urllib.parse import urlsplit
+    from app import job_page_fetcher as fetcher
+
+    class FakeClient:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    monkeypatch.setattr(fetcher.httpx, "Client", lambda **_kwargs: FakeClient())
+    monkeypatch.setattr(fetcher, "_check_url", lambda url: urlsplit(url))
+    monkeypatch.setattr(fetcher, "_robots_allows", lambda *_args: (True, 1.0))
+    monkeypatch.setattr(
+        fetcher,
+        "_request_once",
+        lambda *_args, **_kwargs: (
+            200, {"content-type": "application/pdf"}, b"<html>not PDF</html>", "https://sedepe.pe.gov.br/quadro.pdf"
+        ),
+    )
+
+    with pytest.raises(fetcher.JobPageFetchError) as error:
+        fetcher.fetch_job_pdf("https://sedepe.pe.gov.br/quadro.pdf")
+    assert error.value.code == "invalid_pdf"
