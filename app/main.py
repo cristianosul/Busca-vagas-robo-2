@@ -22,6 +22,7 @@ from app.repository import (
     list_sources,
     update_source_status,
     list_discovery_results,
+    list_official_vacancy_listings,
 )
 from app.search_engine import (
     SearchEngine,
@@ -443,6 +444,46 @@ def get_saved_discoveries(
         raise HTTPException(
             status_code=500,
             detail="Não foi possível consultar as descobertas salvas.",
+        )
+
+
+@app.get("/admin/official-vacancy-listings")
+def get_official_vacancy_listings(
+    state: str | None = Query(default=None, min_length=2, max_length=2, pattern=r"^[A-Za-z]{2}$"),
+    municipality_name: str | None = Query(default=None, min_length=2, max_length=150),
+    status: str | None = Query(default=None, pattern=r"^(review|stale)$"),
+    limit: int = Query(default=100, ge=1, le=200),
+    x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
+):
+    """Consulta linhas extraídas de listas oficiais sem criar candidatas."""
+    require_source_admin(x_admin_token)
+    try:
+        results = list_official_vacancy_listings(
+            state=state,
+            municipality_name=municipality_name,
+            status=status,
+            limit=limit,
+        )
+        return {
+            "total": len(results),
+            "filters": {
+                "state": state.upper() if state else None,
+                "municipality_name": municipality_name,
+                "status": status,
+                "limit": limit,
+            },
+            "results": results,
+            "candidate_creation": False,
+            "automatic_approval": False,
+            "publishing_enabled": False,
+        }
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception:
+        logger.exception("Erro ao consultar linhas oficiais de vagas")
+        raise HTTPException(
+            status_code=500,
+            detail="Não foi possível consultar as listas oficiais.",
         )
 
 
