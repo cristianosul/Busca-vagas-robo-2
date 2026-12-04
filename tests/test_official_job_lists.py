@@ -344,3 +344,139 @@ def test_pdf_table_rows_preserve_merged_municipality_and_skip_totals():
     assert len(parsed) == 2
     assert [item.municipality_name for item in parsed] == ["Bezerros", "Bezerros"]
     assert [item.quantity for item in parsed] == [2, 1]
+
+
+def test_parse_sine_pi_five_column_pdf_preserves_units_pcd_and_external_state():
+    from pathlib import Path
+
+    fixture = Path(__file__).parent / "fixtures" / "sine_pi_2026-12-03.pdf"
+    document_url = (
+        "https://portal.pi.gov.br/sine/download/29/vagas-de-emprego/1725/"
+        "ofertas-de-vagas-em-03-de-dezembro-de-2026.pdf"
+    )
+    listings = parse_official_vacancy_pdf(
+        fixture.read_bytes(),
+        source_url="https://portal.pi.gov.br/sine/",
+        document_url=document_url,
+        state="PI",
+        today=date(2026, 12, 4),
+    )
+
+    assert len(listings) == 64
+    assert sum(item.quantity for item in listings) == 377
+    assert sum(item.quantity for item in listings if item.special_category == "PCD") == 33
+    assert sum(1 for item in listings if item.special_category == "PCD") == 7
+    assert sum(1 for item in listings if item.municipality_name == "Floriano") == 22
+    assert sum(1 for item in listings if item.municipality_name == "Picos") == 1
+    assert sum(1 for item in listings if item.municipality_name == "Alto Parnaíba" and item.state == "MA") == 2
+    assert all(item.status == "review" for item in listings)
+    assert not any(item.title == "Atendente de padaria" for item in listings)
+    assert not any(item.title == "Assistente de vendas" for item in listings)
+    assert sum(
+        1 for item in listings
+        if item.municipality_name == "Floriano" and item.title == "Pedreiro"
+    ) == 3
+    assert any(
+        item.title == "Coordenador de restaurante" and "subway timon" in (item.details or "").lower()
+        for item in listings
+    )
+
+
+def test_worker_infers_unique_municipality_mentioned_as_workplace():
+    listing = parse_official_vacancy_text(
+        "Municípios | Vagas | Descrição | Local de Trabalho | Contrato | Salário | Escolaridade | Experiência\n"
+        "TERESINA | 1 | COORDENADOR DE RESTAURANTE | TERESINA | PERMANENTE | - | MÉDIO | -",
+        source_url=SOURCE_URL,
+        document_url=PDF_URL,
+        state="PE",
+        today=date(2026, 12, 3),
+    )[0]
+    listing = OfficialVacancyListing(
+        **{
+            **listing.to_dict(),
+            "details": "Coordenar a equipe da subway timon, dominando os processos da unidade.",
+        }
+    )
+    inferred = worker._infer_workplace_municipality(
+        listing,
+        {"teresina": {"PI"}, "timon": {"MA"}},
+    )
+    assert inferred == ("Timon", "MA")
+
+
+def test_official_worker_saves_pi_pdf_with_ibge_checked_cross_state_locations(
+    isolated_repository, monkeypatch
+):
+    from pathlib import Path
+
+    fixture = Path(__file__).parent / "fixtures" / "sine_pi_2026-12-03.pdf"
+    document_url = (
+        "https://portal.pi.gov.br/sine/download/29/vagas-de-emprego/1725/"
+        "ofertas-de-vagas-em-03-de-dezembro-de-2026.pdf"
+    )
+    source = {
+        "id": 99,
+        "state": "PI",
+        "municipality_name": "Teresina",
+        "category": "municipality:PI",
+        "normalized_url": document_url,
+        "result": {
+            "title": "Ofertas de vagas SINE Piauí",
+            "snippet": "Lista de vagas de emprego do SINE atualizada para o Piauí.",
+        },
+    }
+    monkeypatch.setattr(worker, "_load_discoveries", lambda _limit: [source])
+    monkeypatch.setattr(
+        worker,
+        "fetch_job_pdf",
+        lambda _url: SimpleNamespace(content=fixture.read_bytes(), final_url=document_url),
+    )
+
+    summary = worker.run_worker(source_limit=1, max_documents_per_source=1)
+
+    assert summary.documents_processed == 1
+    assert summary.listings_saved == 64
+    assert summary.listings_location_mismatch == 0
+    assert summary.failed == 0
+    assert len(isolated_repository.list_official_vacancy_listings(limit=100)) == 64
+
+    # Reprocessamento idempotente: as mesmas 64 linhas atualizam seus registros.
+    second_summary = worker.run_worker(source_limit=1, max_documents_per_source=1)
+    assert second_summary.listings_saved == 64
+    assert len(isolated_repository.list_official_vacancy_listings(limit=100)) == 64
+
+    ma_rows = isolated_repository.list_official_vacancy_listings(state="MA", limit=20)
+    assert {row["municipality_name"] for row in ma_rows} == {"Alto Parnaíba", "Timon"}
+    assert len(ma_rows) == 3
+    pcd_rows = [
+        row for row in isolated_repository.list_official_vacancy_listings(limit=100)
+        if row["payload"].get("special_category") == "PCD"
+    ]
+    assert len(pcd_rows) == 7
+    assert isolated_repository.list_candidates() == []
+    assert isolated_repository.list_extracted_jobs() == []
+
+
+def test_listing_key_keeps_previous_hash_for_existing_eight_column_rows():
+    import hashlib
+
+    listing = parse_official_vacancy_text(
+        official_table_text(),
+        source_url=SOURCE_URL,
+        document_url=PDF_URL,
+        state="PE",
+        today=date(2026, 12, 3),
+    )[0]
+    payload = listing.to_dict()
+    payload.pop("details", None)
+    payload.pop("special_category", None)
+    legacy_fields = (
+        "document_url", "publication_date", "municipality_name", "state",
+        "title", "quantity", "workplace", "contract_type", "salary",
+        "education", "experience",
+    )
+    legacy_stable = {key: payload.get(key) for key in legacy_fields}
+    expected = hashlib.sha256(
+        repr(sorted(legacy_stable.items())).encode("utf-8")
+    ).hexdigest()
+    assert listing_key(payload) == expected
