@@ -1,9 +1,9 @@
 """
 Piloto controlado de descoberta municipal do Busca Vagas — Robô 2.
 
-Executa somente três municípios previamente definidos, com duas consultas
+Executa cinco municípios, um por grande região do Brasil, com duas consultas
 por município (pesquisa geral e Facebook público indexado), até 3 resultados
-por consulta. Salva descobertas brutas no Neon; não enfileira extração,
+por consulta. Salva descobertas brutas no banco; não enfileira extração,
 não cria candidatos e não publica vagas.
 """
 
@@ -20,9 +20,11 @@ from app.search_engine import SearchEngine, TavilySearchProvider
 
 
 PILOT_MUNICIPALITY_CODES = (
-    "4305108",  # Caxias do Sul/RS
-    "3550308",  # São Paulo/SP
-    "2611606",  # Recife/PE
+    "1200401",  # Rio Branco/AC — Norte
+    "2611606",  # Recife/PE — Nordeste
+    "5300108",  # Brasília/DF — Centro-Oeste
+    "3550308",  # São Paulo/SP — Sudeste
+    "4305108",  # Caxias do Sul/RS — Sul
 )
 RESULTS_PER_QUERY = 3
 
@@ -67,7 +69,7 @@ def main() -> int:
     total_errors = 0
 
     print("PILOTO MUNICIPAL — ROBÔ 2")
-    print("Escopo: 3 municípios; 2 consultas por município; limite 3 resultados.")
+    print("Escopo: 5 municípios (um por região); 2 consultas por município; limite 3 resultados.")
     print("Persistência: descobertas brutas no banco; sem extração ou publicação.")
     print("")
 
@@ -121,7 +123,7 @@ def main() -> int:
         print("")
 
     print("RESUMO DO PILOTO")
-    print(f"Municípios previstos: {len(PILOT_MUNICIPALITY_CODES)}")
+    print(f"Municípios previstos: {len(PILOT_MUNICIPALITY_CODES)} (Norte, Nordeste, Centro-Oeste, Sudeste e Sul)")
     print(f"Consultas executadas: {total_queries} (máximo previsto: 6)")
     print(f"Resultados encontrados: {total_matches}")
     print(f"Descobertas salvas/atualizadas: {total_saved_or_updated}")
