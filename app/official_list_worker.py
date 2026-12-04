@@ -247,6 +247,36 @@ def _municipalities_by_state() -> dict[str, set[str]]:
     return index
 
 
+def _infer_workplace_municipality(
+    listing, municipality_index: dict[str, set[str]]
+) -> tuple[str, str] | None:
+    """Infere local explícito mencionado nos detalhes, sem substituir por suposição.
+
+    Só considera município presente no catálogo IBGE, com UF única, citado logo
+    após um marcador de local ou nome de unidade/empresa (ex.: "Subway Timon").
+    """
+    details = _fold(str(getattr(listing, "details", None) or ""))
+    if not details:
+        return None
+    current_city = _fold(str(getattr(listing, "municipality_name", "")))
+    candidates: set[tuple[str, str]] = set()
+    for city_name, states in municipality_index.items():
+        if city_name == current_city or len(city_name) < 4 or len(states) != 1:
+            continue
+        pattern = re.compile(rf"(?<![a-z]){re.escape(city_name)}(?![a-z])")
+        for match in pattern.finditer(details):
+            prefix = details[max(0, match.start() - 35):match.start()]
+            if match.start() <= 120 and re.search(
+                r"\b(?:trabalhar em|subway|unidade|loja|posto)\s+$", prefix
+            ):
+                candidates.add((city_name, next(iter(states))))
+                break
+    if len(candidates) != 1:
+        return None
+    city_name, target_state = next(iter(candidates))
+    return city_name.title(), target_state.upper()
+
+
 def run_worker(
     *,
     source_limit: int = DEFAULT_SOURCE_LIMIT,
@@ -307,18 +337,27 @@ def run_worker(
                 )
                 summary.documents_processed += 1
                 for listing in listings:
-                    valid_states = municipality_index.get(_fold(listing.municipality_name), set())
-                    if state not in valid_states:
+                    inferred_location = _infer_workplace_municipality(listing, municipality_index)
+                    target_city = listing.municipality_name
+                    target_state = str(listing.state or state).upper()
+                    if inferred_location:
+                        target_city, target_state = inferred_location
+                    valid_states = municipality_index.get(_fold(target_city), set())
+                    if target_state not in valid_states:
                         summary.listings_location_mismatch += 1
                         logger.warning(
-                            "Linha ignorada: município %s não foi confirmado na UF %s pelo catálogo IBGE.",
-                            listing.municipality_name,
+                            "Linha ignorada: município %s não foi confirmado na UF %s pelo catálogo IBGE (UF da fonte: %s).",
+                            target_city,
+                            target_state,
                             state,
                         )
                         continue
+                    listing_payload = listing.to_dict()
+                    listing_payload["municipality_name"] = target_city
+                    listing_payload["state"] = target_state
                     saved = save_official_vacancy_listing(
-                        listing,
-                        source_key=listing_key(listing),
+                        listing_payload,
+                        source_key=listing_key(listing_payload),
                     )
                     summary.listings_saved += 1
                     if listing.status == "stale":
