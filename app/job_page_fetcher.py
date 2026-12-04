@@ -35,6 +35,7 @@ ROBOTS_USER_AGENT = "BuscaVagasBot"
 REQUEST_TIMEOUT_SECONDS = 10.0
 MAX_TOTAL_SECONDS = 30.0
 MAX_HTML_BYTES = 1_000_000
+MAX_PDF_BYTES = 8_000_000
 MAX_ROBOTS_BYTES = 256_000
 MAX_REDIRECTS = 5
 MAX_URL_LENGTH = 2048
@@ -52,6 +53,19 @@ class JobPageFetchError(RuntimeError):
     def __init__(self, message: str, *, code: str = "fetch_error"):
         super().__init__(message)
         self.code = code
+
+
+@dataclass(frozen=True)
+class FetchedJobPDF:
+    """PDF público obtido com validação HTTPS, robots.txt e limites."""
+
+    requested_url: str
+    final_url: str
+    status_code: int
+    content_type: str
+    content: bytes
+    redirects: tuple[str, ...]
+    robots_checked: bool
 
 
 @dataclass(frozen=True)
@@ -456,8 +470,111 @@ def fetch_job_page(url: str) -> FetchedJobPage:
     )
 
 
+def fetch_job_pdf(url: str) -> FetchedJobPDF:
+    """Obtém PDF público pesquisável respeitando HTTPS, DNS, robots e limites.
+
+    A função não executa OCR. PDFs protegidos, grandes ou servidos como outros
+    tipos de conteúdo são recusados. Redirecionamentos são revalidados em cada
+    domínio, assim como no leitor HTML.
+    """
+    _check_url(url)
+    deadline = monotonic() + MAX_TOTAL_SECONDS
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "application/pdf,application/octet-stream;q=0.9",
+        "Accept-Encoding": "gzip, deflate",
+        "Connection": "close",
+    }
+    redirects: list[str] = []
+    current_url = url
+
+    try:
+        with httpx.Client(
+            timeout=REQUEST_TIMEOUT_SECONDS,
+            follow_redirects=False,
+            headers=headers,
+            trust_env=False,
+            verify=True,
+        ) as client:
+            for redirect_number in range(MAX_REDIRECTS + 1):
+                _remaining_time(deadline)
+                _check_url(current_url)
+                allowed, crawl_interval = _robots_allows(
+                    client, current_url, deadline
+                )
+                if not allowed:
+                    raise JobPageFetchError(
+                        "A regra de robots.txt não permite acessar este documento.",
+                        code="robots_disallowed",
+                    )
+                status, response_headers, body, _ = _request_once(
+                    client,
+                    current_url,
+                    deadline,
+                    max_bytes=MAX_PDF_BYTES,
+                    minimum_interval=crawl_interval,
+                )
+                if status in REDIRECT_STATUSES:
+                    if redirect_number >= MAX_REDIRECTS:
+                        raise JobPageFetchError(
+                            "Limite de redirecionamentos excedido.",
+                            code="too_many_redirects",
+                        )
+                    location = response_headers.get("location")
+                    if not location:
+                        raise JobPageFetchError(
+                            "Redirecionamento sem endereço de destino.",
+                            code="invalid_redirect",
+                        )
+                    next_url = urljoin(current_url, location)
+                    _check_url(next_url)
+                    redirects.append(next_url)
+                    current_url = next_url
+                    continue
+                if status < 200 or status >= 300:
+                    raise JobPageFetchError(
+                        f"O documento retornou HTTP {status}.",
+                        code="http_status",
+                    )
+                content_type = response_headers.get("content-type", "").lower()
+                if content_type and not any(
+                    marker in content_type
+                    for marker in ("application/pdf", "application/octet-stream")
+                ):
+                    raise JobPageFetchError(
+                        "O endereço não retornou um PDF.",
+                        code="invalid_content_type",
+                    )
+                if not body.startswith(b"%PDF-"):
+                    raise JobPageFetchError(
+                        "O conteúdo recebido não possui assinatura PDF válida.",
+                        code="invalid_pdf",
+                    )
+                _remaining_time(deadline)
+                return FetchedJobPDF(
+                    requested_url=url,
+                    final_url=current_url,
+                    status_code=status,
+                    content_type=content_type or "application/pdf",
+                    content=body,
+                    redirects=tuple(redirects),
+                    robots_checked=True,
+                )
+    except JobPageFetchError:
+        raise
+    except (httpx.HTTPError, TimeoutError) as exc:
+        raise JobPageFetchError(
+            "A leitura do PDF falhou ou excedeu o prazo.",
+            code="network_or_timeout",
+        ) from exc
+
+    raise JobPageFetchError("Não foi possível obter o PDF.", code="fetch_error")
+
+
 __all__ = [
     "FetchedJobPage",
+    "FetchedJobPDF",
     "JobPageFetchError",
     "fetch_job_page",
+    "fetch_job_pdf",
 ]
