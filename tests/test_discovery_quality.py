@@ -39,7 +39,8 @@ def test_sedepe_is_official_pe_state_source():
                "Vagas das Agências de Trabalho de todo o estado de Pernambuco.")
     assert result["result_type"] == "institutional_portal"
     assert result["geographic_scope"] == "state"
-    assert result["location_status"] == "consistent"
+    assert result["location_status"] == "state_scope_only"
+    assert "only_state_confirmed_municipality_not_confirmed" in result["flags"]
 
 def test_third_party_hpg_page_is_generic_not_official_portal():
     result = q("SINE Empregos 2025: Vagas Abertas - HPG", "https://hpg.com.br/?p=38395",
@@ -59,7 +60,7 @@ def test_group_location_uses_group_title_not_posts_from_other_cities():
                "Post: vaga no Shopping Villa Lobos. Outra oportunidade em Minas Gerais. Vaga em Cumbica.",
                "São Paulo", "SP")
     assert result["result_type"] == "job_group"
-    assert result["location_status"] == "consistent"
+    assert result["location_status"] == "state_scope_only"
     assert "multiple_locations_detected" not in result["flags"]
 
 def test_group_without_target_location_is_not_confirmed_not_mixed():
@@ -69,17 +70,28 @@ def test_group_without_target_location_is_not_confirmed_not_mixed():
     assert result["result_type"] == "job_group"
     assert result["location_status"] == "not_confirmed"
 
-def test_local_group_with_multiple_explicit_ufs_in_title_is_mixed_no_longer_applies():
+def test_statewide_group_title_is_not_municipality_confirmation():
     result = q("Vagas de emprego SP", "https://facebook.com/groups/622892869698501",
                "Vaga no Shopping Villa Lobos, São Paulo. Outra oportunidade em Minas Gerais.",
                "São Paulo", "SP")
-    assert result["location_status"] == "consistent"
+    assert result["location_status"] == "state_scope_only"
 
 def test_local_post_at_other_city_and_uf_is_mismatch():
     result = q("Tenda Atacado contratando", "https://facebook.com/empresa/posts/123",
                "📍 Av. Guerino Lubiani, Piracicaba - SP.")
     assert result["result_type"] == "individual_vacancy"
     assert result["location_status"] == "mismatch"
+
+def test_same_state_without_target_municipality_is_not_local_confirmation():
+    result = q(
+        "Contratando vendedor",
+        "https://empresa.example/vagas/porto-alegre",
+        "Vaga para vendedor em Porto Alegre/RS.",
+        "Caxias do Sul",
+        "RS",
+    )
+    assert result["location_status"] == "state_scope_only"
+
 
 def test_facebook_group_url_is_not_individual_post():
     result = q("Vagas em Caxias do Sul", "https://facebook.com/groups/vagas.caxias",
@@ -193,6 +205,20 @@ def test_extraction_gate_blocks_wrong_or_mixed_location():
     )
     assert wrong["eligible"] is False
     assert mixed["eligible"] is False
+
+
+def test_extraction_gate_blocks_statewide_page_without_target_municipality():
+    result = extraction_discovery(
+        "Contratando vendedor",
+        "https://www.sedepe.pe.gov.br/vaga-de-emprego",
+        "Vagas das Agências de Trabalho de todo o estado de Pernambuco.",
+        city="Recife",
+        uf="PE",
+    )
+    assert result["eligible"] is False
+    assert result["assessment"]["geographic_scope"] == "state"
+    assert result["assessment"]["location_status"] == "state_scope_only"
+    assert any("state_scope_only" in reason for reason in result["reasons"])
 
 
 def test_extraction_gate_blocks_stale_and_future_publication_dates():
