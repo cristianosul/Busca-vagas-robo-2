@@ -122,6 +122,85 @@ def test_enqueue_extraction_is_idempotent(isolated_repository):
     assert len(isolated_repository.list_extraction_queue()) == 1
 
 
+def test_enqueue_extraction_deduplicates_same_url_across_municipalities(
+    isolated_repository,
+):
+    url = "https://empresa.example/vagas/mesma-pagina?utm_source=municipio-a"
+    first = isolated_repository.save_discovery_result(
+        municipality_code="4305108",
+        municipality_name="Caxias do Sul",
+        state="RS",
+        category="job_search",
+        query="vagas Caxias do Sul",
+        normalized_url=url,
+        result={
+            "title": "Contratando auxiliar administrativo",
+            "url": url,
+            "snippet": "Vaga para auxiliar em Caxias do Sul/RS. Envie seu currículo.",
+        },
+    )
+    second_url = "https://empresa.example/vagas/mesma-pagina?utm_source=municipio-b"
+    second = isolated_repository.save_discovery_result(
+        municipality_code="4314407",
+        municipality_name="Pelotas",
+        state="RS",
+        category="job_search",
+        query="vagas Pelotas",
+        normalized_url=second_url,
+        result={
+            "title": "Contratando auxiliar administrativo",
+            "url": second_url,
+            "snippet": "Vaga para auxiliar em Caxias do Sul/RS e Pelotas/RS. Envie seu currículo.",
+        },
+    )
+
+    first_queue = isolated_repository.enqueue_extraction(first["id"])
+    second_queue = isolated_repository.enqueue_extraction(second["id"])
+
+    assert first_queue["id"] == second_queue["id"]
+    assert len(isolated_repository.list_extraction_queue()) == 1
+    assert first_queue["normalized_url"] == "https://empresa.example/vagas/mesma-pagina"
+
+
+def test_bulk_enqueue_deduplicates_same_normalized_url_across_municipalities(
+    isolated_repository,
+):
+    url = "https://empresa.example/vagas/compartilhada"
+    first = isolated_repository.save_discovery_result(
+        municipality_code="4305108",
+        municipality_name="Caxias do Sul",
+        state="RS",
+        category="job_search",
+        query="vagas Caxias do Sul",
+        normalized_url=url,
+        result={
+            "title": "Contratando auxiliar administrativo",
+            "url": url,
+            "snippet": "Vaga para auxiliar em Caxias do Sul/RS. Envie seu currículo.",
+        },
+    )
+    isolated_repository.save_discovery_result(
+        municipality_code="4314407",
+        municipality_name="Pelotas",
+        state="RS",
+        category="job_search",
+        query="vagas Pelotas",
+        normalized_url=url + "?utm_campaign=pelotas",
+        result={
+            "title": "Contratando auxiliar administrativo",
+            "url": url + "?utm_campaign=pelotas",
+            "snippet": "Vaga para auxiliar em Caxias do Sul/RS. Envie seu currículo.",
+        },
+    )
+
+    added = isolated_repository.enqueue_pending_extractions(limit=10)
+    queue = isolated_repository.list_extraction_queue()
+
+    assert added == 1
+    assert len(queue) == 1
+    assert queue[0]["discovery_result_id"] == first["id"] or queue[0]["normalized_url"] == url
+
+
 def test_enqueue_extraction_requires_existing_discovery(isolated_repository):
     with pytest.raises(ValueError, match="não encontrado"):
         isolated_repository.enqueue_extraction(999)
@@ -402,6 +481,52 @@ def test_extraction_queue_listing_never_exposes_lease_token(isolated_repository)
     assert "lease_token" not in row
 
 
+def test_extracted_job_keeps_all_municipality_discovery_associations(
+    isolated_repository,
+):
+    url = "https://empresa.example/vagas/proveniencia"
+    first = isolated_repository.save_discovery_result(
+        municipality_code="4305108",
+        municipality_name="Caxias do Sul",
+        state="RS",
+        category="job_search",
+        query="consulta Caxias",
+        normalized_url=url,
+        result={"title": "Vaga em Caxias", "url": url},
+    )
+    second = isolated_repository.save_discovery_result(
+        municipality_code="4314407",
+        municipality_name="Pelotas",
+        state="RS",
+        category="job_search",
+        query="consulta Pelotas",
+        normalized_url=url + "?utm_source=pelotas",
+        result={"title": "Vaga em Caxias", "url": url},
+    )
+
+    saved = isolated_repository.save_extracted_job(
+        make_extracted(page_url=url),
+        discovery_result_id=first["id"],
+        source_url=url,
+    )
+    with repo.db_session() as conn:
+        rows = repo.execute(
+            conn,
+            """
+            SELECT discovery_result_id
+            FROM extracted_job_discoveries
+            WHERE extracted_job_id = ?
+            ORDER BY discovery_result_id
+            """,
+            (saved["id"],),
+        ).fetchall()
+
+    assert {row["discovery_result_id"] for row in rows} == {
+        first["id"],
+        second["id"],
+    }
+
+
 def test_incomplete_extraction_is_saved_without_candidate_or_score(isolated_repository):
     saved = isolated_repository.save_extracted_job(make_extracted())
     fetched = isolated_repository.get_extracted_job(BASE_URL)
@@ -541,3 +666,132 @@ def test_candidate_duplicate_merges_evidence_and_recalculates_score(isolated_rep
     assert evidence["company_verified"] is True
     assert evidence["original_page_verified"] is True
     assert len(evidence["evidence_records"]) == 2
+
+
+
+def test_init_db_migrates_legacy_extraction_queue_deduplicating_urls(
+    tmp_path, monkeypatch
+):
+    """Keeps legacy rows while allowing only one task per normalized URL."""
+    import sqlite3
+
+    db_path = tmp_path / "legacy_extraction_queue.db"
+    monkeypatch.setattr(repo, "DATABASE_URL", "")
+    monkeypatch.setattr(repo, "DB_PATH", db_path)
+
+    url = "https://empresa.example/vagas/compartilhada"
+    now = "2026-12-05T10:00:00+00:00"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("""
+            CREATE TABLE discovery_results (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                municipality_code TEXT NOT NULL,
+                municipality_name TEXT NOT NULL,
+                state TEXT NOT NULL,
+                category TEXT NOT NULL,
+                query TEXT NOT NULL,
+                normalized_url TEXT NOT NULL,
+                result_json TEXT NOT NULL,
+                first_seen_at TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE extraction_queue (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                discovery_result_id INTEGER NOT NULL UNIQUE,
+                status TEXT NOT NULL DEFAULT 'pending',
+                attempts INTEGER NOT NULL DEFAULT 0,
+                max_attempts INTEGER NOT NULL DEFAULT 5,
+                available_at TEXT NOT NULL,
+                lease_token TEXT,
+                lease_expires_at TEXT,
+                last_error TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                completed_at TEXT
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE extracted_jobs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                normalized_url TEXT NOT NULL UNIQUE,
+                page_url TEXT NOT NULL,
+                canonical_url TEXT,
+                job_url TEXT,
+                identifier TEXT,
+                discovery_result_id INTEGER,
+                source_name TEXT,
+                source_url TEXT,
+                status TEXT NOT NULL,
+                extraction_json TEXT NOT NULL,
+                first_seen_at TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+        """)
+        for code, city, query in (
+            ("4305108", "Caxias do Sul", "vagas Caxias"),
+            ("4314407", "Pelotas", "vagas Pelotas"),
+        ):
+            conn.execute(
+                """INSERT INTO discovery_results (
+                    municipality_code, municipality_name, state, category,
+                    query, normalized_url, result_json, first_seen_at, last_seen_at
+                ) VALUES (?, ?, 'RS', 'job_search', ?, ?, ?, ?, ?)""",
+                (code, city, query, url, '{"title":"Contratando auxiliar"}', now, now),
+            )
+        conn.executemany(
+            """INSERT INTO extraction_queue (
+                discovery_result_id, status, attempts, max_attempts,
+                available_at, created_at, updated_at
+            ) VALUES (?, 'pending', 0, 5, ?, ?, ?)""",
+            [(1, now, now, now), (2, now, now, now)],
+        )
+        conn.execute(
+            """INSERT INTO extracted_jobs (
+                normalized_url, page_url, discovery_result_id, source_url,
+                status, extraction_json, first_seen_at, last_seen_at,
+                created_at, updated_at
+            ) VALUES (?, ?, 1, ?, 'incomplete', '{}', ?, ?, ?, ?)""",
+            (url, url, url, now, now, now, now),
+        )
+
+    repo.init_db()
+
+    with repo.db_session() as conn:
+        queue = repo.execute(
+            conn,
+            "SELECT id, discovery_result_id, normalized_url, status, last_error "
+            "FROM extraction_queue ORDER BY id",
+        ).fetchall()
+        associations = repo.execute(
+            conn,
+            """SELECT discovery_result_id FROM extracted_job_discoveries
+               WHERE extracted_job_id = 1 ORDER BY discovery_result_id""",
+        ).fetchall()
+        index_rows = repo.execute(
+            conn,
+            "SELECT name FROM sqlite_master WHERE type = 'index' "
+            "AND name = 'ux_extraction_queue_normalized_url'",
+        ).fetchall()
+
+    assert len(queue) == 2  # no historical queue row was deleted
+    assert {row["normalized_url"] for row in queue} == {url}
+    assert sum(row["status"] == "pending" for row in queue) == 1
+    suppressed = [row for row in queue if row["status"] == "completed"]
+    assert len(suppressed) == 1
+    assert "Deduplicada por URL" in suppressed[0]["last_error"]
+    assert [row["discovery_result_id"] for row in associations] == [1, 2]
+    assert len(index_rows) == 1
+
+    # Re-running migrations keeps the original pending task as the keeper.
+    repo.init_db()
+    with repo.db_session() as conn:
+        second_pass = repo.execute(
+            conn,
+            "SELECT id, status, last_error FROM extraction_queue ORDER BY id",
+        ).fetchall()
+    assert sum(row["status"] == "pending" for row in second_pass) == 1
+    assert any(row["status"] == "completed" and "Deduplicada por URL" in (row["last_error"] or "") for row in second_pass)
