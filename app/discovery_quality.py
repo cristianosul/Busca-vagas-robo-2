@@ -166,32 +166,47 @@ def _explicit_other_ufs(text, target_state):
 
 def location_signal(text, municipality_name, target_state, *, kind="generic_page",
                     geographic_scope_value="unknown", source_state=None):
-    """Avalia localidade; em grupos, não confunde posts de membros com sede do grupo."""
+    """Avalia município e UF sem tratar uma simples menção à UF como localidade.
+
+    "consistent" exige o nome do município pesquisado. Uma coincidência apenas
+    de estado vira "state_scope_only" e fica fora da extração municipal.
+    """
     normalized = plain(text)
     city = plain(municipality_name)
     state = target_state.upper()
     has_target_city = bool(city and re.search(rf"\b{re.escape(city)}\b", normalized))
     has_target_state = bool(
-        re.search(rf"\b(?:estado de )?{re.escape(plain(UF_NAMES.get(state, state)))}\b", normalized)
-        or re.search(rf"(?:[,/ -]){state}\b", text, re.I)
+        re.search(
+            rf"\b(?:estado de )?{re.escape(plain(UF_NAMES.get(state, state)))}\b",
+            normalized,
+        )
+        or re.search(rf"(?:[,/ -]){re.escape(state)}\b", text, re.I)
     )
+
+    # Grupos são classificados pelo nome do grupo, não por postagens de membros.
     if kind == "job_group":
-        if has_target_city or has_target_state:
+        if has_target_city:
             return "consistent"
+        if has_target_state:
+            return "state_scope_only"
         other_ufs = _explicit_other_ufs(text, state)
         return "mismatch" if other_ufs else "not_confirmed"
+
     if geographic_scope_value == "national":
-        return "not_confirmed" if kind == "generic_page" else (
-            "consistent" if has_target_city else "not_confirmed"
-        )
+        return "consistent" if has_target_city and kind != "generic_page" else "not_confirmed"
+
     if geographic_scope_value == "state" and source_state:
-        return "consistent" if source_state.upper() == state else "mismatch"
+        if source_state.upper() != state:
+            return "mismatch"
+        return "consistent" if has_target_city else "state_scope_only"
+
     other_ufs = _explicit_other_ufs(text, state)
-    has_target = has_target_city or has_target_state
-    if has_target:
+    if has_target_city:
         return "mixed" if other_ufs else "consistent"
     if other_ufs:
         return "mismatch"
+    if has_target_state:
+        return "state_scope_only"
     return "not_confirmed"
 
 def assess_discovery(result, *, municipality_name, state, today=None, stale_after_days=45):
@@ -243,6 +258,8 @@ def assess_discovery(result, *, municipality_name, state, today=None, stale_afte
         flags.append("multiple_locations_detected")
     elif location == "not_confirmed":
         flags.append("location_not_confirmed")
+    elif location == "state_scope_only":
+        flags.append("only_state_confirmed_municipality_not_confirmed")
     if date_status == "stale":
         flags.append("date_older_than_threshold")
     elif date_status == "unknown":
@@ -392,8 +409,11 @@ def assess_extraction_eligibility(
     reasons = []
     if assessment["result_type"] != "individual_vacancy":
         reasons.append(f"tipo de resultado não é vaga individual: {assessment['result_type']}")
-    if assessment["location_status"] in {"mismatch", "mixed"}:
-        reasons.append(f"localidade incompatível ou ambígua: {assessment['location_status']}")
+    if assessment["location_status"] in {"mismatch", "mixed", "state_scope_only"}:
+        reasons.append(
+            "localidade incompatível, estadual ou ambígua: "
+            f"{assessment['location_status']}"
+        )
     if assessment["date_status"] in {"stale", "invalid_future"}:
         reasons.append(f"data antiga ou futura: {assessment['date_status']}")
 
