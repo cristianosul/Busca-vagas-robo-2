@@ -1078,6 +1078,8 @@ def test_search_municipality_executes_general_and_facebook_queries(fake_engine_c
     assert "SINE Aceguá RS" in report.queries[0]
     assert report.queries[1].startswith("site:facebook.com")
     assert all(call[1] == 10 for call in engine.calls)
+    assert "site:facebook.com/groups" in report.queries[1]
+    assert "inurl:posts" in report.queries[1]
 
 
 def test_search_municipality_records_facebook_category_and_location(
