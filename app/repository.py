@@ -1220,6 +1220,116 @@ def enqueue_extraction(
     return dict(row)
 
 
+def enqueue_single_extraction(
+    discovery_result_id: int,
+    *,
+    max_attempts: int = 5,
+):
+    """Enfileira exatamente uma descoberta sem varrer ou recuperar outras tarefas.
+
+    Este caminho é destinado a execuções manuais controladas. Ele não inicializa
+    esquema, não faz varredura de descobertas e recusa qualquer URL que já tenha
+    histórico na fila, evitando processar acidentalmente outra descoberta.
+    """
+    _positive_integer(discovery_result_id, "discovery_result_id")
+    _positive_integer(max_attempts, "max_attempts", maximum=100)
+    now = utc_now()
+
+    with db_session(
+        immediate=True,
+        statement_timeout_ms=10_000,
+        lock_timeout_ms=5_000,
+    ) as conn:
+        discovery_lock = " FOR UPDATE" if DATABASE_URL else ""
+        discovery = execute(
+            conn,
+            """
+            SELECT id, municipality_name, state, category, normalized_url,
+                   result_json, first_seen_at, last_seen_at
+            FROM discovery_results WHERE id = ?
+            """ + discovery_lock,
+            (discovery_result_id,),
+        ).fetchone()
+        if not discovery:
+            raise ValueError("Resultado de descoberta não encontrado.")
+        if str(discovery["category"]).startswith("social:"):
+            raise ValueError(
+                "Descobertas de redes sociais ficam em revisão separada e "
+                "não podem entrar na extração automática de páginas."
+            )
+
+        eligibility = _extraction_eligibility_for_row(discovery)
+        if not eligibility["eligible"]:
+            reason = "; ".join(eligibility["reasons"])
+            raise ValueError(
+                "Descoberta não elegível para extração automática: " + reason
+            )
+
+        normalized_url = discovery["normalized_url"]
+        queue_lock = " FOR UPDATE" if DATABASE_URL else ""
+        existing_rows = execute(
+            conn,
+            """
+            SELECT id, discovery_result_id, normalized_url, status, attempts,
+                   max_attempts, available_at, lease_token, lease_expires_at
+            FROM extraction_queue
+            WHERE discovery_result_id = ? OR normalized_url = ?
+            ORDER BY id
+            """ + queue_lock,
+            (discovery_result_id, normalized_url),
+        ).fetchall()
+
+        if existing_rows:
+            if len(existing_rows) != 1:
+                raise ValueError(
+                    "A URL já possui múltiplos registros na fila; execução "
+                    "controlada recusada para evitar duplicidade."
+                )
+            existing = dict(existing_rows[0])
+            if (
+                existing["discovery_result_id"] != discovery_result_id
+                or existing["normalized_url"] != normalized_url
+            ):
+                raise ValueError(
+                    "A URL já está associada a outra descoberta; execução "
+                    "controlada recusada."
+                )
+            if existing["attempts"] >= existing["max_attempts"]:
+                raise ValueError("A tarefa específica já atingiu o limite de tentativas.")
+            if existing["status"] != "pending":
+                raise ValueError(
+                    "A tarefa específica não está pendente "
+                    f"(status atual: {existing['status']})."
+                )
+            if existing["lease_token"] or existing["lease_expires_at"]:
+                raise ValueError("A tarefa específica possui lease ativo.")
+            if existing["available_at"] > now:
+                raise ValueError(
+                    "A tarefa específica está aguardando o intervalo de nova tentativa."
+                )
+            return {**existing, "created": False}
+
+        inserted = execute(
+            conn,
+            """
+            INSERT INTO extraction_queue (
+                discovery_result_id, normalized_url, status, attempts,
+                max_attempts, available_at, created_at, updated_at
+            ) VALUES (?, ?, 'pending', 0, ?, ?, ?, ?)
+            ON CONFLICT DO NOTHING
+            RETURNING id, discovery_result_id, normalized_url, status, attempts,
+                      max_attempts, available_at, lease_token, lease_expires_at
+            """,
+            (discovery_result_id, normalized_url, max_attempts, now, now, now),
+        ).fetchone()
+        if not inserted:
+            raise ValueError(
+                "A URL foi enfileirada simultaneamente por outra execução; "
+                "nenhuma tarefa foi reservada."
+            )
+        return {**dict(inserted), "created": True}
+
+
 def enqueue_pending_extractions(
     limit: int = 500,
     *,
@@ -1312,7 +1422,11 @@ def enqueue_pending_extractions(
     return inserted_count
 
 
-def claim_next_extraction(*, lease_seconds: int = 300):
+def claim_next_extraction(
+    *,
+    lease_seconds: int = 300,
+    discovery_result_id: int | None = None,
+):
     """Reserva somente tarefas ainda elegíveis no instante da execução.
 
     A revalidação protege também tarefas antigas já presentes na fila antes
@@ -1323,6 +1437,8 @@ def claim_next_extraction(*, lease_seconds: int = 300):
     lease_seconds = _positive_integer(
         lease_seconds, "lease_seconds", maximum=86_400
     )
+    if discovery_result_id is not None:
+        _positive_integer(discovery_result_id, "discovery_result_id")
     now_dt = datetime.now(timezone.utc)
     now = now_dt.isoformat()
     expires_at = (now_dt + timedelta(seconds=lease_seconds)).isoformat()
@@ -1336,6 +1452,11 @@ def claim_next_extraction(*, lease_seconds: int = 300):
     ) as conn:
         lock_clause = " FOR UPDATE OF q SKIP LOCKED" if DATABASE_URL else ""
         for _ in range(max_invalid_to_skip):
+            discovery_filter = (
+                " AND q.discovery_result_id = ?"
+                if discovery_result_id is not None else ""
+            )
+            query_params = (now, discovery_result_id) if discovery_result_id is not None else (now,)
             row = execute(
                 conn,
                 """
@@ -1350,10 +1471,12 @@ def claim_next_extraction(*, lease_seconds: int = 300):
                 LEFT JOIN discovery_results d
                     ON d.id = q.discovery_result_id
                 WHERE q.status = 'pending' AND q.available_at <= ?
+                  AND q.attempts < q.max_attempts
+                """ + discovery_filter + """
                 ORDER BY q.available_at ASC, q.id ASC
                 LIMIT 1
                 """ + lock_clause,
-                (now,),
+                query_params,
             ).fetchone()
             if not row:
                 return None
