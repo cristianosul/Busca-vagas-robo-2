@@ -350,6 +350,33 @@ def _is_social_host(host):
     return any(host == domain or host.endswith("." + domain) for domain in SOCIAL_HOSTS)
 
 
+
+def result_matches_municipality(result, municipality_name, state):
+    """Confirma a localidade usando apenas evidências do próprio resultado.
+
+    A consulta que originou a pesquisa nunca é considerada evidência.
+    Exige confirmação explícita do município e da UF; resultados estaduais,
+    nacionais ou sem localidade confirmada permanecem como não verificados.
+    """
+    if not isinstance(municipality_name, str) or not municipality_name.strip():
+        return False
+    if not isinstance(state, str) or not re.fullmatch(r"[A-Za-z]{2}", state.strip()):
+        return False
+    if isinstance(result, dict):
+        payload = dict(result)
+    else:
+        payload = {
+            key: getattr(result, key, None)
+            for key in ("title", "url", "snippet", "content", "description")
+        }
+    assessment = assess_discovery(
+        payload,
+        municipality_name=municipality_name.strip(),
+        state=state.strip().upper(),
+    )
+    return assessment.get("location_status") == "consistent"
+
+
 def assess_extraction_eligibility(
     discovery,
     *,
@@ -375,6 +402,12 @@ def assess_extraction_eligibility(
         }
 
     category = discovery.get("category")
+    if isinstance(category, str) and category.strip().lower().startswith("unverified:"):
+        return {
+            "eligible": False,
+            "reasons": ["localidade da descoberta não foi confirmada na pesquisa municipal"],
+            "assessment": None,
+        }
     if isinstance(category, str) and category.strip().lower().startswith("social:"):
         return {
             "eligible": False,
