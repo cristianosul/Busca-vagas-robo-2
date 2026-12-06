@@ -1,4 +1,4 @@
-name: Testes PostgreSQL do Scheduler Municipal
+name: Testes PostgreSQL do Scheduler Municipal e da fila de extração
 
 on:
   push:
@@ -62,9 +62,24 @@ jobs:
           python -m pip install -r requirements.txt
           python -m pip install pytest
 
-      - name: Executar testes de integração PostgreSQL
+      - name: Validar URL exclusiva de teste
+        env:
+          TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/busca_vagas_test
+        run: |
+          test -n "$TEST_DATABASE_URL"
+          case "$TEST_DATABASE_URL" in
+            postgresql://postgres:postgres@localhost:5432/busca_vagas_test) echo "PostgreSQL temporário configurado." ;;
+            *) echo "::error::URL de teste inesperada."; exit 1 ;;
+          esac
+
+      - name: Executar testes PostgreSQL (nenhum skip permitido)
         env:
           DATABASE_URL: ""
           TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/busca_vagas_test
         run: |
-          python -m pytest -vv -ra tests/test_municipality_scheduler_postgres.py tests/test_extraction_queue_postgres.py
+          set -o pipefail
+          python -m pytest -vv -ra tests/test_municipality_scheduler_postgres.py tests/test_extraction_queue_postgres.py 2>&1 | tee postgres-tests.log
+          if grep -q "SKIPPED" postgres-tests.log; then
+            echo "::error::Testes PostgreSQL foram ignorados; a execução não será considerada válida."
+            exit 1
+          fi
