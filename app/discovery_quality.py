@@ -19,7 +19,7 @@ MONTHS = {name:i for i,name in enumerate(
 UF_PATTERN = r"AC|AL|AP|AM|BA|CE|DF|ES|GO|MA|MT|MS|MG|PA|PB|PR|PE|PI|RJ|RN|RS|RO|RR|SC|SP|SE|TO"
 NATIONAL_JOB_PLATFORMS = {
     "indeed.com", "linkedin.com", "infojobs.com.br", "glassdoor.com.br",
-    "catho.com.br", "vagas.com.br", "empregos.com.br",
+    "catho.com.br", "vagas.com.br", "empregos.com.br", "bne.com.br",
 }
 
 def plain(value):
@@ -85,6 +85,34 @@ def _official_state_host(host):
 def _is_host_or_subdomain(host, domain):
     return host == domain or host.endswith("." + domain)
 
+def _is_job_listing_path(host, path):
+    """Reconhece rotas conhecidas de busca/listagem, sem bloquear páginas de vaga."""
+    host = (host or "").lower()
+    path = (path or "").lower()
+    if not path or path == "/":
+        return False
+    if _is_host_or_subdomain(host, "bne.com.br"):
+        return path.startswith(("/vagas-de-emprego", "/vagas/", "/busca"))
+    if _is_host_or_subdomain(host, "infojobs.com.br"):
+        return path.startswith(("/vagas-de-", "/ofertas-de-trabalho", "/empregos/"))
+    if _is_host_or_subdomain(host, "empregos.com.br"):
+        return path.startswith(("/vagas/", "/busca", "/empregos/"))
+    if any(_is_host_or_subdomain(host, domain) for domain in NATIONAL_JOB_PLATFORMS):
+        return path.startswith(("/search", "/jobs", "/empregos", "/vagas"))
+    return False
+
+
+def _looks_like_statewide_sine_news(text):
+    normalized = plain(text)
+    has_sine = bool(re.search(r"\b(?:sines?|sistema nacional de emprego|agencias? do sine)\b", normalized))
+    has_volume = bool(re.search(r"\b\d{2,}[.\d]*\s+(?:mil\s+)?(?:vagas|oportunidades|empregos)\b", normalized))
+    has_state = _text_state(normalized) is not None
+    has_news_verb = any(term in normalized for term in (
+        "contratam", "abrem", "oferecem", "disponibilizam", "tem", "ofertam",
+    ))
+    return has_sine and has_volume and has_state and has_news_verb
+
+
 def classify_type(title, url, snippet):
     text = plain(f"{title} {snippet}")
     host = (urlsplit(url).hostname or "").lower()
@@ -93,9 +121,10 @@ def classify_type(title, url, snippet):
         return "job_group"
     if host == "hpg.com.br" or host.endswith(".hpg.com.br"):
         return "generic_page"
-    if any(_is_host_or_subdomain(host, domain) for domain in NATIONAL_JOB_PLATFORMS):
-        if path in {"", "/"} or path.startswith(("/search", "/jobs", "/empregos")):
-            return "generic_page"
+    if _looks_like_statewide_sine_news(text):
+        return "news"
+    if _is_job_listing_path(host, path):
+        return "job_listing"
     news_cues = (
         "noticia", "reportagem", "jornal", "saiba como", "segundo a",
         "mil vagas", "mil oportunidades", "mais de ", "materia publicada",
@@ -120,9 +149,18 @@ def classify_type(title, url, snippet):
     return "generic_page"
 
 def _text_state(text):
+    """Identifica UF explicitamente apresentada como escopo da notícia/fonte."""
     normalized = plain(text)
     for uf, name in UF_NAMES.items():
-        if re.search(rf"\b(?:todo o estado de|em todo o estado de|estado de|agencias do sine do|agencias de trabalho de todo o estado de)\s+{re.escape(name)}\b", normalized):
+        name_pattern = re.escape(name)
+        if re.search(
+            rf"\b(?:todo o estado de|em todo o estado de|estado de|"
+            rf"agencias do sine do|agencias de trabalho de todo o estado de|"
+            rf"no|na|do|da|de|em|para)\s+{name_pattern}\b",
+            normalized,
+        ):
+            return uf
+        if re.search(rf"\b(?:no|na|do|da|de|em|para)\s+{uf.lower()}\b", normalized):
             return uf
     return None
 
