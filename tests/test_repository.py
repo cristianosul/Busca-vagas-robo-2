@@ -377,6 +377,169 @@ def test_claim_next_extraction_returns_lease_and_discovery(isolated_repository):
     assert claimed["discovery_result"]["result"]["title"] == "Contratando Auxiliar administrativo - Caxias do Sul/RS"
 
 
+def test_claim_revalidates_old_queued_discovery_and_blocks_without_attempt(
+    isolated_repository,
+):
+    discovery = add_discovery(isolated_repository)
+    queue = isolated_repository.enqueue_extraction(discovery["id"])
+
+    # Simula uma descoberta que entrou na fila antes da regra atual de qualidade.
+    with repo.db_session(immediate=True) as conn:
+        repo.execute(
+            conn,
+            "UPDATE discovery_results SET result_json = ? WHERE id = ?",
+            (
+                json.dumps({
+                    "title": "Sines contratam para 1.732 vagas no Espírito Santo",
+                    "url": "https://www.agazeta.com.br/empregos/sines-contratam-vagas-no-espirito-santo",
+                    "snippet": "As agências do Sine abrem oportunidades no Espírito Santo.",
+                }),
+                discovery["id"],
+            ),
+        )
+
+    assert isolated_repository.claim_next_extraction() is None
+    blocked = isolated_repository.list_extraction_queue()[0]
+    assert blocked["id"] == queue["id"]
+    assert blocked["status"] == "failed"
+    assert blocked["attempts"] == 0
+    with repo.db_session() as conn:
+        stored_queue = repo.execute(
+            conn,
+            "SELECT lease_token, lease_expires_at FROM extraction_queue WHERE id = ?",
+            (queue["id"],),
+        ).fetchone()
+    assert stored_queue["lease_token"] is None
+    assert stored_queue["lease_expires_at"] is None
+    assert "revalidação de elegibilidade" in blocked["last_error"]
+    assert "result_type_news" in blocked["last_error"] or "news" in blocked["last_error"]
+    # A descoberta bruta continua preservada para auditoria.
+    stored = isolated_repository.list_discovery_results()[0]
+    assert stored["id"] == discovery["id"]
+    assert "Espírito Santo" in stored["result"]["title"]
+
+
+def test_claim_blocks_the_five_legacy_false_positive_queue_records(
+    isolated_repository,
+):
+    cases = [
+        {
+            "code": "2911600", "city": "Governador Mangabeira", "state": "BA",
+            "url": "https://www.infojobs.com.br/vagas-de-gerente-relacionamento-pj-em-governador-mangabeira,-ba.aspx",
+            "title": "Vagas de Emprego de Gerente de Relacionamento PJ em Governador Mangabeira - BA",
+            "snippet": "PJ em Governador Mangabeira - BA Relevantes Recentes Próximas",
+        },
+        {
+            "code": "2908903", "city": "Coração de Maria", "state": "BA",
+            "url": "https://empregos.com.br/vagas/oportunidades-em-coracao-de-maria-ba",
+            "title": "152 vagas de emprego em Coração de Maria, BA",
+            "snippet": "Coração de Maria, BA Até Distância Salário Tipo de vaga",
+        },
+        {
+            "code": "2908507", "city": "Conceição do Jacuípe", "state": "BA",
+            "url": "https://www.agazeta.com.br/concursos-e-empregos/empregos/sines-abrem-1541-vagas-de-emprego-e-estagio-no-es-1221",
+            "title": "Sines abrem 1.541 vagas de emprego e estágio no ES",
+            "snippet": "SINE DA SERRA Como se candidatar",
+        },
+        {
+            "code": "1600055", "city": "Serra do Navio", "state": "AP",
+            "url": "https://www.bne.com.br/vagas-de-emprego-em-serra-do-navio-ap",
+            "title": "Vagas de emprego em Serra do Navio / AP",
+            "snippet": "Abrir Vaga Vaga De Atendente Comercial",
+        },
+        {
+            "code": "1600154", "city": "Pedra Branca do Amapari", "state": "AP",
+            "url": "https://www.agazeta.com.br/empregos/sines-contratam-para-1732-vagas-de-emprego-no-espirito-santo-0521",
+            "title": "Sines contratam para 1.732 vagas de emprego no Espírito Santo",
+            "snippet": "As agências do Sine abrem a semana com 1.732 oportunidades no Espírito Santo",
+        },
+    ]
+    now = repo.utc_now()
+    saved_discoveries = []
+    for case in cases:
+        saved = isolated_repository.save_discovery_result(
+            municipality_code=case["code"],
+            municipality_name=case["city"],
+            state=case["state"],
+            category=f"municipality:{case['state']}",
+            query=f"vagas {case['city']} {case['state']}",
+            normalized_url=case["url"],
+            result={
+                "provider": "tavily",
+                "title": case["title"],
+                "url": case["url"],
+                "snippet": case["snippet"],
+            },
+        )
+        saved_discoveries.append(saved)
+
+    with repo.db_session(immediate=True) as conn:
+        for saved, case in zip(saved_discoveries, cases):
+            repo.execute(
+                conn,
+                """INSERT INTO extraction_queue (
+                    discovery_result_id, normalized_url, status, attempts,
+                    max_attempts, available_at, created_at, updated_at
+                ) VALUES (?, ?, 'pending', 0, 5, ?, ?, ?)""",
+                (saved["id"], case["url"], now, now, now),
+            )
+
+    assert isolated_repository.claim_next_extraction() is None
+    queue = isolated_repository.list_extraction_queue()
+    assert len(queue) == 5
+    assert all(row["status"] == "failed" for row in queue)
+    assert all(row["attempts"] == 0 for row in queue)
+    assert all("revalidação de elegibilidade" in row["last_error"] for row in queue)
+    assert len(isolated_repository.list_discovery_results()) == 5
+
+
+def test_claim_skips_ineligible_legacy_task_and_claims_next_valid_task(
+    isolated_repository,
+):
+    invalid = add_discovery(
+        isolated_repository,
+        url="https://www.agazeta.com.br/empregos/sines-contratam-vagas-no-espirito-santo",
+        result={
+            "title": "Sines contratam para 1.732 vagas no Espírito Santo",
+            "url": "https://www.agazeta.com.br/empregos/sines-contratam-vagas-no-espirito-santo",
+            "snippet": "As agências do Sine abrem oportunidades no Espírito Santo.",
+        },
+    )
+    valid = add_discovery(
+        isolated_repository,
+        url="https://empresa.example/vagas/validada",
+        result={
+            "title": "Contratando Auxiliar administrativo - Caxias do Sul/RS",
+            "url": "https://empresa.example/vagas/validada",
+            "snippet": "Vaga para auxiliar em Caxias do Sul/RS. Envie seu currículo.",
+        },
+    )
+
+    # Inserção direta simula tarefas antigas que já estavam na fila.
+    now = repo.utc_now()
+    with repo.db_session(immediate=True) as conn:
+        for item in (invalid, valid):
+            repo.execute(
+                conn,
+                """INSERT INTO extraction_queue (
+                    discovery_result_id, normalized_url, status, attempts,
+                    max_attempts, available_at, created_at, updated_at
+                ) VALUES (?, ?, 'pending', 0, 5, ?, ?, ?)""",
+                (item["id"], item["normalized_url"], now, now, now),
+            )
+
+    claimed = isolated_repository.claim_next_extraction()
+    assert claimed is not None
+    assert claimed["discovery_result"]["id"] == valid["id"]
+    queue = isolated_repository.list_extraction_queue()
+    invalid_row = next(row for row in queue if row["discovery_result_id"] == invalid["id"])
+    valid_row = next(row for row in queue if row["discovery_result_id"] == valid["id"])
+    assert invalid_row["status"] == "failed"
+    assert invalid_row["attempts"] == 0
+    assert valid_row["status"] == "running"
+    assert valid_row["attempts"] == 1
+
+
 def test_claim_does_not_return_same_running_task_twice(isolated_repository):
     discovery = add_discovery(isolated_repository)
     isolated_repository.enqueue_extraction(discovery["id"])
