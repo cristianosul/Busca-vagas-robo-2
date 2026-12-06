@@ -387,6 +387,78 @@ def _is_social_host(host):
     return any(host == domain or host.endswith("." + domain) for domain in SOCIAL_HOSTS)
 
 
+def _is_social_permalink(host, path, url=""):
+    """Aceita URLs de publicações individuais, não perfis ou grupos."""
+    host = (host or "").lower().rstrip(".")
+    path = (path or "").lower()
+
+    if host.endswith("facebook.com"):
+        return bool(re.search(
+            r"/(?:posts|videos|reel|permalink)/", path
+        )) or (
+            path.rstrip("/") == "/watch"
+            and bool(re.search(r"(?:\?|&)v=", url))
+        )
+
+    if host.endswith("instagram.com"):
+        return bool(re.match(r"/(?:p|reel|tv)/[^/]+", path))
+
+    if host.endswith("linkedin.com"):
+        return "/posts/" in path or "/feed/update/" in path
+
+    if host.endswith("tiktok.com"):
+        return bool(re.search(r"/video/\d+", path))
+
+    if host.endswith(("x.com", "twitter.com")):
+        return bool(re.search(r"/status/\d+", path))
+
+    if host.endswith(("youtube.com", "youtu.be")):
+        return path.startswith(("/watch", "/shorts/", "/live/")) or host == "youtu.be"
+
+    if host.endswith("threads.net"):
+        return bool(re.search(r"/post/[^/]+", path))
+
+    if host.endswith(("t.me", "telegram.me")):
+        return bool(re.search(r"/\d+$", path))
+
+    return False
+
+
+def _has_individual_vacancy_signals(text):
+    """Exige sinais de vaga e de candidatura ou condições."""
+    normalized = plain(text)
+
+    vacancy = any(term in normalized for term in (
+        "vaga",
+        "vagas",
+        "estamos contratando",
+        "contratando",
+        "oportunidade aberta",
+        "oportunidades abertas",
+        "processo seletivo",
+    ))
+
+    application = any(term in normalized for term in (
+        "envie seu curriculo",
+        "enviar curriculo",
+        "encaminhe o curriculo",
+        "candidatar",
+        "candidate-se",
+        "curriculo para",
+        "whatsapp",
+        "e-mail",
+        "email",
+        "requisitos",
+        "salario",
+        "beneficios",
+        "experiencia",
+        "inscricoes ate",
+    ))
+
+    return vacancy and application
+    
+
+
 def result_matches_municipality(result, municipality_name, state):
     """Confirma vaga individual com município e UF explícitos."""
     if not isinstance(municipality_name, str) or not municipality_name.strip():
