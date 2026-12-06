@@ -89,13 +89,23 @@ def process_claimed_extraction(
     claimed: dict[str, Any],
     *,
     retry_delay_seconds: int = DEFAULT_RETRY_DELAY_SECONDS,
+    max_extracted_jobs: int | None = None,
 ) -> dict[str, Any]:
-    """Lê, extrai e persiste uma reserva; nunca cria nem pontua candidatos."""
+    """Lê, extrai e persiste uma reserva; nunca cria nem pontua candidatos.
+
+    ``max_extracted_jobs`` permite ao modo controlado persistir somente o
+    primeiro registro encontrado na página. O worker normal mantém o limite
+    integral do extrator.
+    """
     retry_delay_seconds = _positive_integer(
         retry_delay_seconds,
         "retry_delay_seconds",
         maximum=7 * 24 * 3600,
     )
+    if max_extracted_jobs is not None:
+        max_extracted_jobs = _positive_integer(
+            max_extracted_jobs, "max_extracted_jobs", maximum=50
+        )
     queue_id = claimed.get("id") if isinstance(claimed, dict) else None
     lease_token = claimed.get("lease_token") if isinstance(claimed, dict) else None
     if isinstance(queue_id, bool) or not isinstance(queue_id, int) or queue_id < 1:
@@ -110,6 +120,8 @@ def process_claimed_extraction(
             fetched.html,
             page_url=fetched.final_url,
         )
+        if max_extracted_jobs is not None:
+            extracted_jobs = extracted_jobs[:max_extracted_jobs]
         if not extracted_jobs:
             raise RuntimeError("Nenhum registro de vaga foi extraído da página.")
 
