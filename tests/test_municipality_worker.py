@@ -59,7 +59,7 @@ def make_match():
         result=SimpleNamespace(
             title="Auxiliar administrativo em Caxias do Sul - RS",
             url="https://empresa.example/vaga/123",
-            snippet="Oportunidade de emprego em Caxias do Sul/RS.",
+            snippet="Vaga para auxiliar administrativo em Caxias do Sul/RS.",
             provider="test",
         ),
         category="municipality:RS",
