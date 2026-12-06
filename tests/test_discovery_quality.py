@@ -255,3 +255,79 @@ def test_extraction_gate_blocks_non_https_urls():
     )
     assert result["eligible"] is False
     assert "HTTPS" in result["reasons"][0]
+
+
+def test_real_sine_news_in_es_is_classified_as_statewide_news_for_ap():
+    result = extraction_discovery(
+        "Sines contratam para 1.732 vagas de emprego no Espírito Santo",
+        "https://www.agazeta.com.br/empregos/sines-contratam-para-1732-vagas-de-emprego-no-espirito-santo-0521",
+        "Oportunidades divulgadas pelos Sines do Espírito Santo.",
+        city="Pedra Branca do Amapari",
+        uf="AP",
+    )
+    assert result["eligible"] is False
+    assert result["assessment"]["result_type"] == "news"
+    assert result["assessment"]["geographic_scope"] == "state"
+    assert result["assessment"]["location_status"] == "mismatch"
+
+
+def test_real_sine_news_in_es_is_classified_as_statewide_news_for_ba():
+    result = extraction_discovery(
+        "Sines abrem 1.541 vagas de emprego e estágio no ES",
+        "https://www.agazeta.com.br/concursos-e-empregos/empregos/sines-abrem-1541-vagas-de-emprego-e-estagio-no-es-1221",
+        "Vagas disponíveis nas agências do Sine da Serra, no Espírito Santo.",
+        city="Conceição do Jacuípe",
+        uf="BA",
+    )
+    assert result["eligible"] is False
+    assert result["assessment"]["result_type"] == "news"
+    assert result["assessment"]["geographic_scope"] == "state"
+    assert result["assessment"]["location_status"] == "mismatch"
+
+
+def test_real_bne_city_search_page_is_listing_not_individual_vacancy():
+    result = extraction_discovery(
+        "Vagas de emprego em Serra do Navio - AP",
+        "https://www.bne.com.br/vagas-de-emprego-em-serra-do-navio-ap",
+        "Confira vagas de emprego em Serra do Navio e outras cidades.",
+        city="Serra do Navio",
+        uf="AP",
+    )
+    assert result["eligible"] is False
+    assert result["assessment"]["result_type"] == "job_listing"
+
+
+def test_real_empregos_com_br_city_listing_is_not_individual_vacancy():
+    result = extraction_discovery(
+        "152 vagas de emprego no Empregos.com.br em Coração de Maria, BA",
+        "https://empregos.com.br/vagas/oportunidades-em-coracao-de-maria-ba",
+        "Encontre oportunidades de emprego em Coração de Maria.",
+        city="Coração de Maria",
+        uf="BA",
+    )
+    assert result["eligible"] is False
+    assert result["assessment"]["result_type"] == "job_listing"
+
+
+def test_real_infojobs_search_url_is_not_individual_vacancy():
+    result = extraction_discovery(
+        "Vagas de gerente de relacionamento PJ em Governador Mangabeira",
+        "https://www.infojobs.com.br/vagas-de-gerente-relacionamento-pj-em-governador-mangabeira,-ba.aspx",
+        "Confira oportunidades em várias cidades e candidate-se.",
+        city="Governador Mangabeira",
+        uf="BA",
+    )
+    assert result["eligible"] is False
+    assert result["assessment"]["result_type"] == "job_listing"
+
+
+def test_bne_individual_vacancy_page_remains_eligible():
+    result = extraction_discovery(
+        "Contratando vendedor",
+        "https://www.bne.com.br/vaga-de-emprego/123456",
+        "Vaga para vendedor em Serra do Navio, AP. Envie seu currículo.",
+        city="Serra do Navio",
+        uf="AP",
+    )
+    assert result["eligible"] is True
+    assert result["assessment"]["result_type"] == "individual_vacancy"
