@@ -34,6 +34,7 @@ from app.repository import (
     init_db,
     save_discovery_result,
 )
+from app.discovery_quality import result_matches_municipality
 from app.search_engine import (
     SearchEngine,
     TavilySearchProvider,
@@ -256,6 +257,19 @@ def _save_report(
             raise ValueError(
                 "Resultado sem URL normalizada."
             )
+        # Guarda o resultado bruto, mas não o apresenta como municipal
+        # quando a própria página não confirma município e UF.
+        if not result_matches_municipality(
+            result,
+            municipality["name"],
+            municipality["state"],
+        ):
+            category = (
+                category
+                if category.strip().lower().startswith("unverified:")
+                else f"unverified:{category}"
+            )
+
         save_discovery_result(
             municipality_code=municipality["code"],
             municipality_name=municipality["name"],
