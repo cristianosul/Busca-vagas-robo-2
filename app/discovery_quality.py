@@ -337,6 +337,10 @@ def assess_discovery(result, *, municipality_name, state, today=None, stale_afte
         flags.append("location_not_confirmed")
     elif location == "state_scope_only":
         flags.append("only_state_confirmed_municipality_not_confirmed")
+    elif location == "city_without_state":
+        flags.append("municipality_name_found_state_not_confirmed")
+    if kind == "job_group" and _has_individual_vacancy_signals(text):
+        flags.append("group_may_contain_individual_vacancy_posts")
     if date_status == "stale":
         flags.append("date_older_than_threshold")
     elif date_status == "unknown":
