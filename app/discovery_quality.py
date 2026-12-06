@@ -453,6 +453,10 @@ def _has_individual_vacancy_signals(text):
         "beneficios",
         "experiencia",
         "inscricoes ate",
+        "contratando",
+        "contrata",
+        "admissao",
+        "admissão",
     ))
 
     return vacancy and application
