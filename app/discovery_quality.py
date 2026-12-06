@@ -117,6 +117,14 @@ def classify_type(title, url, snippet):
     text = plain(f"{title} {snippet}")
     host = (urlsplit(url).hostname or "").lower()
     path = (urlsplit(url).path or "").lower()
+    # A página principal de um grupo do Facebook continua sendo um grupo,
+    # mesmo quando a descrição contém palavras associadas a notícias.
+    if (
+        host.endswith("facebook.com")
+        and "/groups/" in path
+        and not _is_social_permalink(host, path, url)
+    ):
+        return "job_group"
 
     if host == "hpg.com.br" or host.endswith(".hpg.com.br"):
         return "generic_page"
