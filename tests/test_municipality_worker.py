@@ -57,9 +57,9 @@ def make_report(matches=(), errors=()):
 def make_match():
     return SimpleNamespace(
         result=SimpleNamespace(
-            title="Auxiliar administrativo",
+            title="Auxiliar administrativo em Caxias do Sul - RS",
             url="https://empresa.example/vaga/123",
-            snippet="Oportunidade de emprego",
+            snippet="Oportunidade de emprego em Caxias do Sul/RS.",
             provider="test",
         ),
         category="municipality:RS",
@@ -162,6 +162,48 @@ def test_worker_saves_discovery_matches(monkeypatch):
     assert saved["state"] == "RS"
     assert saved["category"] == "municipality:RS"
     assert saved["normalized_url"] == "https://empresa.example/vaga/123"
+
+
+
+@pytest.mark.parametrize(
+    "title,url,snippet",
+    [
+        (
+            "SINE Maracanaú tem 139 vagas de emprego",
+            "https://www.maracanau.ce.gov.br/sine-municipal-tem-vagas",
+            "Oportunidades em Maracanaú, Ceará.",
+        ),
+        (
+            "Buscar Emprego no Sistema Nacional de Emprego (Sine)",
+            "https://www.gov.br/pt-br/servicos/buscar-emprego-no-sistema-nacional-de-emprego-sine",
+            "Cidadãos podem buscar vagas no seu município.",
+        ),
+    ],
+)
+def test_worker_preserves_unconfirmed_results_without_assigning_municipality(
+    monkeypatch, title, url, snippet
+):
+    dependencies = patch_worker_dependencies(monkeypatch)
+    match = SimpleNamespace(
+        result=SimpleNamespace(title=title, url=url, snippet=snippet),
+        category="municipality:RS",
+        query="vagas Caxias do Sul RS",
+        normalized_url=url,
+    )
+    stats = worker.run_worker(
+        FakeCoordinator(report=make_report(matches=[match])),
+        batch_index=0,
+        max_municipalities=1,
+    )
+
+    assert stats["completed"] == 1
+    assert stats["results_saved"] == 1
+    assert len(dependencies["saved"]) == 1
+    saved = dependencies["saved"][0]
+    assert saved["municipality_name"] == "Caxias do Sul"
+    assert saved["state"] == "RS"
+    assert saved["category"] == "unverified:municipality:RS"
+
 
 
 def test_worker_retries_failed_municipality(monkeypatch):
