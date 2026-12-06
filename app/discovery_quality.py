@@ -117,36 +117,73 @@ def classify_type(title, url, snippet):
     text = plain(f"{title} {snippet}")
     host = (urlsplit(url).hostname or "").lower()
     path = (urlsplit(url).path or "").lower()
-    if "facebook.com/groups/" in (url or "").lower() and "/posts/" not in path:
-        return "job_group"
+
     if host == "hpg.com.br" or host.endswith(".hpg.com.br"):
         return "generic_page"
+
     if _looks_like_statewide_sine_news(text):
         return "news"
+
     if _is_job_listing_path(host, path):
         return "job_listing"
+
     news_cues = (
         "noticia", "reportagem", "jornal", "saiba como", "segundo a",
         "mil vagas", "mil oportunidades", "mais de ", "materia publicada",
-        "nesta sexta", "nesta terca", "para esta terca", "disponiveis nas agencias",
+        "nesta sexta", "nesta terca", "para esta terca",
+        "disponiveis nas agencias",
     )
     if any(cue in text for cue in news_cues):
         return "news"
+
+    if _is_social_host(host):
+        is_group = (
+            host.endswith("facebook.com")
+            and "/groups/" in path
+        )
+        if is_group and not _is_social_permalink(host, path, url):
+            return "job_group"
+
+        if not _is_social_permalink(host, path, url):
+            return "social_profile"
+
+        return (
+            "individual_vacancy"
+            if _has_individual_vacancy_signals(text)
+            else "social_post"
+        )
+
     if host == "gov.br" or host.endswith(".gov.br") or _official_state_host(host):
         return "institutional_portal"
+
     if any(x in text for x in (
         "secretaria de desenvolvimento profissional e empreendedorismo",
-        "secretaria estadual do trabalho", "fundacao gaucha do trabalho",
-        "fundação gaúcha do trabalho", "agencia fgtas/sine",
+        "secretaria estadual do trabalho",
+        "fundacao gaucha do trabalho",
+        "fundação gaúcha do trabalho",
+        "agencia fgtas/sine",
     )):
         return "institutional_portal"
-    if any(x in text for x in ("agencia de emprego", "consultoria de recrutamento", "headhunter")):
+
+    if any(x in text for x in (
+        "agencia de emprego",
+        "consultoria de recrutamento",
+        "headhunter",
+    )):
         return "agency"
-    if any(x in text for x in ("contratando", "envie seu curriculo", "vaga para", "vagas abertas", "requisitos", "candidatar")):
+
+    if any(x in text for x in (
+        "contratando",
+        "envie seu curriculo",
+        "vaga para",
+        "vagas abertas",
+        "requisitos",
+        "candidatar",
+    )):
         return "individual_vacancy"
-    if "facebook.com" in host:
-        return "individual_vacancy" if "/posts/" in path else "job_group"
+
     return "generic_page"
+    
 
 def _text_state(text):
     """Identifica UF explicitamente apresentada como escopo da notícia/fonte."""
