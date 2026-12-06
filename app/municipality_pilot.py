@@ -138,10 +138,10 @@ def main() -> int:
                 )
 
                 if confirmed:
-                    status = "CONFIRMADA"
+                    status = "MUNICIPAL CONFIRMADA — VAGA INDIVIDUAL"
                     total_confirmed += 1
                 else:
-                    status = "UNVERIFIED — NÃO CONFIRMADA"
+                    status = "NÃO CONFIRMADA COMO VAGA MUNICIPAL"
                     total_unverified += 1
 
                 record = {
