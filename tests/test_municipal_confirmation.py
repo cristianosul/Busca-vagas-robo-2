@@ -99,4 +99,53 @@ def test_does_not_confuse_city_name_with_state_evidence():
         "Vaga para auxiliar administrativo na cidade de São Paulo.",
     )
     assert not result_matches_municipality(item, "São Paulo", "SP")
+
+
+def test_does_not_confirm_social_profile_even_when_snippet_contains_jobs():
+    item = result(
+        "SAMA Brasília",
+        "https://www.facebook.com/SamaBrasiliaOficial",
+        "VAGAS DE EMPREGO | ATENDENTE DE CAFETERIA. "
+        "Envie currículo pelo WhatsApp.",
+    )
+    assert not result_matches_municipality(item, "Brasília", "DF")
+
+
+def test_confirms_specific_facebook_post_with_individual_vacancy_signals():
+    item = result(
+        "Nobre Rocha Advogados: oportunidade aberta para Recepcionista em Rio Branco/AC",
+        "https://www.facebook.com/nralaw/videos/oportunidade-recepcionista/1184052347906097",
+        "Envie seu currículo até 11/12 para administrativo@example.com. "
+        "Vaga para recepcionista.",
+    )
+    assert result_matches_municipality(item, "Rio Branco", "AC")
+
+
+def test_does_not_confirm_specific_social_post_without_application_evidence():
+    item = result(
+        "Oportunidade de emprego em Recife/PE",
+        "https://www.facebook.com/empresa/posts/123456",
+        "Estamos falando sobre oportunidades na região.",
+    )
+    assert not result_matches_municipality(item, "Recife", "PE")
+
+
+def test_group_page_is_not_confirmed_even_if_snippet_contains_a_job_ad():
+    item = result(
+        "Vagas de Emprego - Caxias do Sul e Região",
+        "https://www.facebook.com/groups/113259317531571",
+        "ESTAMOS CONTRATANDO PINTOR INDUSTRIAL. Caxias do Sul - RS. "
+        "Envie seu currículo pelo WhatsApp.",
+    )
+    assert not result_matches_municipality(item, "Caxias do Sul", "RS")
+
+
+def test_confirms_individual_post_inside_facebook_group():
+    item = result(
+        "VAGA ABERTA: Montador de Equipamentos em Caxias do Sul/RS",
+        "https://www.facebook.com/groups/113259317531571/posts/987654321",
+        "Requisitos: experiência em montagem. Salário R$ 2.500. "
+        "Encaminhe seu currículo pelo WhatsApp.",
+    )
+    assert result_matches_municipality(item, "Caxias do Sul", "RS")
     
