@@ -351,7 +351,7 @@ def _is_social_host(host):
 
 
 def result_matches_municipality(result, municipality_name, state):
-    """Confirma somente vagas individuais com evidência municipal explícita."""
+    """Confirma vaga individual com município e UF explícitos."""
     if not isinstance(municipality_name, str) or not municipality_name.strip():
         return False
     if not isinstance(state, str) or not re.fullmatch(r"[A-Za-z]{2}", state.strip()):
@@ -365,14 +365,34 @@ def result_matches_municipality(result, municipality_name, state):
             for key in ("title", "url", "snippet", "content", "description")
         }
 
+    city = plain(municipality_name.strip())
+    uf = state.strip().upper()
+    text = " ".join(
+        str(payload.get(key) or "")
+        for key in ("title", "snippet", "content", "description")
+    )
+    normalized = plain(text)
+
+    # A cidade precisa aparecer no próprio resultado.
+    has_city = bool(re.search(rf"\b{re.escape(city)}\b", normalized))
+
+    # A UF precisa aparecer como sigla ou nome completo do estado.
+    has_uf = bool(re.search(rf"\b{uf}\b", text, re.I))
+    state_name = plain(UF_NAMES.get(uf, uf))
+    if state_name != city:
+        has_uf = has_uf or bool(
+            re.search(rf"\b{re.escape(state_name)}\b", normalized)
+        )
+
+    if not has_city or not has_uf:
+        return False
+
     assessment = assess_discovery(
         payload,
         municipality_name=municipality_name.strip(),
-        state=state.strip().upper(),
+        state=uf,
     )
 
-    # Menção à cidade não basta. Exigimos uma vaga individual,
-    # localidade consistente e fonte sem escopo estadual ou nacional.
     return (
         assessment.get("result_type") == "individual_vacancy"
         and assessment.get("location_status") == "consistent"
