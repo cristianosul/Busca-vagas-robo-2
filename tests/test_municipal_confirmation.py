@@ -73,3 +73,30 @@ def test_does_not_use_search_query_as_location_evidence():
         "Consulte nossas oportunidades e cadastre seu currículo.",
     )
     assert not result_matches_municipality(item, "Caxias do Sul", "RS")
+
+def test_does_not_confirm_city_without_state_uf():
+    item = result(
+        "Auxiliar administrativo em Caxias do Sul",
+        "https://empresa.example/vaga/789",
+        "Vaga para auxiliar administrativo em Caxias do Sul.",
+    )
+    assert not result_matches_municipality(item, "Caxias do Sul", "RS")
+
+
+def test_confirms_city_with_full_state_name():
+    item = result(
+        "Auxiliar administrativo em Caxias do Sul",
+        "https://empresa.example/vaga/790",
+        "Vaga para auxiliar administrativo em Caxias do Sul, Rio Grande do Sul.",
+    )
+    assert result_matches_municipality(item, "Caxias do Sul", "RS")
+
+
+def test_does_not_confuse_city_name_with_state_evidence():
+    item = result(
+        "Auxiliar administrativo em São Paulo",
+        "https://empresa.example/vaga/791",
+        "Vaga para auxiliar administrativo na cidade de São Paulo.",
+    )
+    assert not result_matches_municipality(item, "São Paulo", "SP")
+    
