@@ -1088,10 +1088,14 @@ def test_search_municipality_records_facebook_category_and_location(
         "name": "Aceguá",
         "state": "RS",
     }
+    
     social_query = (
-        'site:facebook.com ("vagas de emprego" OR "estamos contratando" '
-        'OR "envie currículo") "Aceguá" RS'
+        'site:facebook.com/groups inurl:posts '
+        '("vaga" OR "vagas" OR "estamos contratando" '
+        'OR "envie currículo") '
+        '"Aceguá" RS'
     )
+
     result = make_result(
         "https://www.facebook.com/groups/vagas.acegua/posts/123",
         title="Oportunidade em Aceguá",
