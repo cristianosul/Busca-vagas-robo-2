@@ -155,6 +155,20 @@ def extraction_discovery(title, url, snippet, *, category="job_search", city="Ca
     }, today=TODAY)
 
 
+
+def test_extraction_gate_blocks_unverified_municipality_discovery():
+    result = extraction_discovery(
+        "Contratando auxiliar administrativo",
+        "https://empresa.example/vagas/123",
+        "Vaga para auxiliar administrativo em Caxias do Sul, RS.",
+        category="unverified:municipality:RS",
+    )
+    assert result["eligible"] is False
+    assert result["assessment"] is None
+    assert "localidade da descoberta não foi confirmada" in result["reasons"][0]
+
+
+
 def test_extraction_gate_allows_recent_individual_https_vacancy():
     result = extraction_discovery(
         "Contratando Auxiliar administrativo",
