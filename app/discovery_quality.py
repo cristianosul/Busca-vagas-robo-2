@@ -277,6 +277,8 @@ def location_signal(text, municipality_name, target_state, *, kind="generic_page
 
     other_ufs = _explicit_other_ufs(text, state)
     if has_target_city:
+        if kind == "individual_vacancy" and not has_target_state and not other_ufs:
+            return "city_without_state"
         return "mixed" if other_ufs else "consistent"
     if other_ufs:
         return "mismatch"
