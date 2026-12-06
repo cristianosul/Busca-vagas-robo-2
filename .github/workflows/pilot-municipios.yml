@@ -1,4 +1,4 @@
-name: Piloto municipal controlado — Robô 2
+name: Piloto municipal controlado — Robô 2 (somente leitura)
 
 on:
   workflow_dispatch:
@@ -12,11 +12,10 @@ concurrency:
 
 jobs:
   pilot:
-    name: Pesquisar 3 municípios (máximo 6 consultas)
+    name: Pesquisar 5 municípios (máximo 10 consultas)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
-      DATABASE_URL: ${{ secrets.DATABASE_URL }}
       TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
       PUBLISHING_ENABLED: "false"
       PYTHONUNBUFFERED: "1"
@@ -37,9 +36,9 @@ jobs:
 
       - name: Validar configuração sem exibir segredos
         run: |
-          test -n "$DATABASE_URL" || (echo "DATABASE_URL não configurada" && exit 1)
           test -n "$TAVILY_API_KEY" || (echo "TAVILY_API_KEY não configurada" && exit 1)
           test "$PUBLISHING_ENABLED" = "false"
 
-      - name: Executar piloto municipal
+      - name: Executar piloto municipal somente leitura
         run: python -m app.municipality_pilot
+        
