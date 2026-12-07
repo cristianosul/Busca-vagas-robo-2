@@ -2,15 +2,16 @@
 """
 Piloto controlado de descoberta municipal do Busca Vagas — Robô 2.
 
-Executa até cinco municípios, um por grande região do Brasil, com as
-consultas definidas pelo NationalDiscoveryCoordinator e até 3 resultados
-por consulta. Também pode executar uma consulta complementar por município
+Executa cinco municípios, um por grande região do Brasil, com até
+3 consultas por município e até 3 resultados por consulta.
+
+Também executa no máximo uma consulta complementar por município
 para localizar publicações individuais dentro de grupos do Facebook.
 
 MODO SOMENTE LEITURA:
 - consulta o Tavily;
-- valida município e UF usando evidências do próprio resultado;
-- imprime os resultados e sua classificação;
+- avalia vaga, município, UF e data;
+- imprime resultados para revisão humana;
 - NÃO conecta ao banco;
 - NÃO grava descobertas;
 - NÃO enfileira extração;
@@ -63,6 +64,66 @@ def _result_payload(result):
     }
 
 
+def classify_pilot_result(
+    result,
+    quality,
+    municipality_name,
+    state,
+):
+    """
+    Classifica o resultado sem confundir localização com atualidade.
+
+    A confirmação municipal exige:
+    - vaga individual;
+    - município e UF confirmados no próprio resultado.
+
+    A confirmação de oportunidade atual exige também data recente.
+    """
+
+    location_confirmed = result_matches_municipality(
+        result,
+        municipality_name,
+        state,
+    )
+
+    if not location_confirmed:
+        return (
+            "NÃO CONFIRMADA COMO VAGA MUNICIPAL",
+            "unverified",
+        )
+
+    date_status = quality.get("date_status")
+
+    if date_status == "recent":
+        return (
+            "MUNICIPAL CONFIRMADA — VAGA RECENTE (REVISÃO)",
+            "current",
+        )
+
+    if date_status == "unknown":
+        return (
+            "MUNICÍPIO E VAGA IDENTIFICADOS — DATA NÃO COMPROVADA (REVISÃO)",
+            "date_unknown",
+        )
+
+    if date_status == "stale":
+        return (
+            "VAGA MUNICIPAL COM DATA ANTIGA — NÃO CONTAR COMO ATIVA",
+            "stale",
+        )
+
+    if date_status == "invalid_future":
+        return (
+            "DATA FUTURA INVÁLIDA — NÃO CONFIRMADA COMO ATUAL",
+            "future",
+        )
+
+    return (
+        "MUNICÍPIO E VAGA IDENTIFICADOS — DATA NÃO COMPROVADA (REVISÃO)",
+        "date_unknown",
+    )
+
+
 def main() -> int:
     if not os.getenv("TAVILY_API_KEY", "").strip():
         print("ERRO: TAVILY_API_KEY não configurada.", file=sys.stderr)
@@ -100,7 +161,10 @@ def main() -> int:
 
     total_queries = 0
     total_matches = 0
-    total_confirmed = 0
+    total_current = 0
+    total_date_unknown = 0
+    total_stale = 0
+    total_future = 0
     total_unverified = 0
     total_errors = 0
     total_social_posts = 0
@@ -181,25 +245,22 @@ def main() -> int:
                     state=municipality.state,
                 )
 
-                # Só confirma quando a avaliação identifica uma vaga
-                # individual e as evidências também confirmam o município.
-                confirmed = (
-                    quality.get("result_type") == "individual_vacancy"
-                    and result_matches_municipality(
-                        result,
-                        municipality.name,
-                        municipality.state,
-                    )
+                status, classification = classify_pilot_result(
+                    payload,
+                    quality,
+                    municipality.name,
+                    municipality.state,
                 )
 
-                if confirmed:
-                    status = (
-                        "MUNICIPAL CONFIRMADA — "
-                        "PUBLICAÇÃO INDIVIDUAL (REVISÃO)"
-                    )
-                    total_confirmed += 1
+                if classification == "current":
+                    total_current += 1
+                elif classification == "date_unknown":
+                    total_date_unknown += 1
+                elif classification == "stale":
+                    total_stale += 1
+                elif classification == "future":
+                    total_future += 1
                 else:
-                    status = "NÃO CONFIRMADA COMO VAGA MUNICIPAL"
                     total_unverified += 1
 
                 record = {
@@ -208,6 +269,7 @@ def main() -> int:
                     "ibge_code": municipality.code,
                     "result_number": index,
                     "status": status,
+                    "classification": classification,
                     "category": _value(match, "category"),
                     "query": _value(match, "query"),
                     "normalized_url": _value(match, "normalized_url"),
@@ -253,8 +315,20 @@ def main() -> int:
         f"{total_social_posts}"
     )
     print(
-        "Vagas individuais com município confirmado: "
-        f"{total_confirmed}"
+        "Vagas municipais com data recente confirmada: "
+        f"{total_current}"
+    )
+    print(
+        "Vagas municipais com data não comprovada: "
+        f"{total_date_unknown}"
+    )
+    print(
+        "Vagas municipais com data antiga: "
+        f"{total_stale}"
+    )
+    print(
+        "Vagas municipais com data futura inválida: "
+        f"{total_future}"
     )
     print(
         "Resultados sem confirmação municipal estrita: "
