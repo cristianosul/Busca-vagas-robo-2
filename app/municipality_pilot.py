@@ -96,7 +96,7 @@ def main() -> int:
     print("MODO: SOMENTE PESQUISA E RELATÓRIO; SEM ACESSO AO BANCO")
     print(
         "Escopo: 5 municípios (um por região); "
-        "até 2 consultas por município; até 3 resultados por consulta."
+        "até 3 consultas por município; até 3 resultados por consulta."
     )
     print("Persistência: NÃO")
     print("Extração automática: NÃO")
