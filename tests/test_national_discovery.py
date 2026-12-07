@@ -1072,17 +1072,18 @@ def test_search_municipality_executes_general_and_facebook_queries(fake_engine_c
     coordinator = national_discovery.NationalDiscoveryCoordinator(engine)
 
     report = coordinator.search_municipality(municipality)
-
+ 
     assert len(engine.calls) == 2
     assert len(report.queries) == 2
     assert "SINE Aceguá RS" in report.queries[0]
     assert report.queries[1].startswith("site:facebook.com")
-    assert all(call[1] == 10 for call in engine.calls)    
+    assert all(call[1] == 10 for call in engine.calls)
     assert "site:facebook.com inurl:posts" in report.queries[1]
     assert "site:facebook.com/groups" not in report.queries[1]
     assert '"vaga para"' in report.queries[1]
     assert '"local de trabalho"' in report.queries[1]
     assert '"bairro"' in report.queries[1]
+    assert "-inurl:groups" in report.queries[1]
     
 
 def test_search_municipality_records_facebook_category_and_location(
