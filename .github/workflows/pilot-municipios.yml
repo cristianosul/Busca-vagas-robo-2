@@ -12,7 +12,7 @@ concurrency:
 
 jobs:
   pilot:
-    name: Pesquisar 5 municípios (máximo 10 consultas)
+    name: Pesquisar 5 municípios (máximo 15 consultas)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
