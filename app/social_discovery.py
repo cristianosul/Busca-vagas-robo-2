@@ -1,9 +1,9 @@
 
 """Descoberta conservadora de publicações individuais em grupos do Facebook.
 
-As páginas de grupos são apenas fontes auxiliares para revisão.
-Somente URLs que apontam diretamente para uma publicação do grupo
-podem ser retornadas como publicações individuais.
+As páginas de grupos são pistas auxiliares.
+Somente URLs que apontam diretamente para publicações individuais
+podem ser retornadas como publicações.
 """
 
 import re
@@ -50,10 +50,7 @@ def _is_facebook_host(host):
 
 
 def facebook_group_identifier(url):
-    """Retorna o identificador de uma página-base de grupo do Facebook.
-
-    Não aceita perfis, publicações individuais ou páginas internas do grupo.
-    """
+    """Retorna o identificador de uma página-base de grupo."""
 
     if not isinstance(url, str) or not url.strip():
         return None
@@ -69,11 +66,7 @@ def facebook_group_identifier(url):
     if not _is_facebook_host(parsed.hostname):
         return None
 
-    segments = [
-        segment
-        for segment in parsed.path.split("/")
-        if segment
-    ]
+    segments = [segment for segment in parsed.path.split("/") if segment]
 
     if len(segments) != 2 or segments[0].lower() != "groups":
         return None
@@ -90,7 +83,7 @@ def facebook_group_identifier(url):
 
 
 def is_facebook_group_post_permalink(url, expected_group=None):
-    """Aceita somente permalink individual dentro do grupo esperado."""
+    """Aceita somente permalink individual de publicação de grupo."""
 
     if not isinstance(url, str) or not url.strip():
         return False
@@ -106,11 +99,7 @@ def is_facebook_group_post_permalink(url, expected_group=None):
     if not _is_facebook_host(parsed.hostname):
         return False
 
-    segments = [
-        segment
-        for segment in parsed.path.split("/")
-        if segment
-    ]
+    segments = [segment for segment in parsed.path.split("/") if segment]
 
     if len(segments) != 4:
         return False
@@ -136,18 +125,7 @@ def is_facebook_group_post_permalink(url, expected_group=None):
     return True
 
 
-def build_facebook_group_posts_query(
-    group_url,
-    municipality_name,
-    state,
-):
-    """Monta uma consulta direcionada às publicações de um grupo específico."""
-
-    group_identifier = facebook_group_identifier(group_url)
-
-    if group_identifier is None:
-        raise ValueError("A URL informada não é uma página-base válida de grupo.")
-
+def _validate_municipality(municipality_name, state):
     if (
         not isinstance(municipality_name, str)
         or not municipality_name.strip()
@@ -161,6 +139,23 @@ def build_facebook_group_posts_query(
     ):
         raise ValueError("UF inválida.")
 
+
+def build_facebook_group_posts_query(
+    group_url,
+    municipality_name,
+    state,
+):
+    """Monta consulta direcionada a um grupo específico."""
+
+    group_identifier = facebook_group_identifier(group_url)
+
+    if group_identifier is None:
+        raise ValueError(
+            "A URL informada não é uma página-base válida de grupo."
+        )
+
+    _validate_municipality(municipality_name, state)
+
     query = (
         f'site:facebook.com/groups/{group_identifier}/posts '
         f'"{municipality_name.strip()}" "{state.strip().upper()}" '
@@ -168,9 +163,87 @@ def build_facebook_group_posts_query(
     )
 
     if len(query) > MAX_QUERY_LENGTH:
-        raise ValueError("A consulta de publicação ultrapassou o limite permitido.")
+        raise ValueError(
+            "A consulta de publicação ultrapassou o limite permitido."
+        )
 
     return query
+
+
+def build_facebook_municipality_posts_query(
+    municipality_name,
+    state,
+):
+    """Busca publicações de grupos sem depender de grupo previamente encontrado."""
+
+    _validate_municipality(municipality_name, state)
+
+    query = (
+        'site:facebook.com/groups/ '
+        f'"{municipality_name.strip()}" "{state.strip().upper()}" '
+        '("vaga" OR "contratando" OR "currículo")'
+    )
+
+    if len(query) > MAX_QUERY_LENGTH:
+        raise ValueError(
+            "A consulta municipal de publicações ultrapassou o limite permitido."
+        )
+
+    return query
+
+
+def _search_query(
+    search_engine,
+    query,
+    municipality_name,
+    state,
+    limit,
+    expected_group=None,
+):
+    """Executa uma consulta e conserva somente permalinks individuais."""
+
+    matches = []
+    errors = []
+
+    try:
+        results = search_engine.search(query, limit=limit)
+    except SearchProviderError as exc:
+        errors.append(
+            FacebookPostSearchError(
+                query=query,
+                message=str(exc),
+            )
+        )
+        return matches, errors
+
+    seen_urls = set()
+
+    for result in results:
+        result_url = getattr(result, "url", "")
+
+        if not is_facebook_group_post_permalink(
+            result_url,
+            expected_group=expected_group,
+        ):
+            continue
+
+        if result_url in seen_urls:
+            continue
+
+        seen_urls.add(result_url)
+
+        matches.append(
+            FacebookPostMatch(
+                category="social:facebook_post",
+                query=query,
+                normalized_url=result_url,
+                result=result,
+                municipality=municipality_name,
+                state=state.upper(),
+            )
+        )
+
+    return matches, errors
 
 
 def search_facebook_group_posts(
@@ -182,10 +255,12 @@ def search_facebook_group_posts(
     limit=3,
     max_group_queries=MAX_GROUP_QUERIES_PER_MUNICIPALITY,
 ):
-    """Pesquisa permalinks individuais, com limite rígido de consultas.
+    """Pesquisa publicações individuais com limite rígido de consultas.
 
-    Páginas de grupos nunca são retornadas como publicações individuais.
-    Resultados de outros grupos também são descartados.
+    Se houver grupo conhecido, pesquisa dentro dele.
+    Se não houver grupo conhecido, faz uma busca municipal alternativa.
+
+    Nunca retorna páginas-base de grupos como publicações individuais.
     """
 
     if isinstance(group_urls, str):
@@ -206,29 +281,62 @@ def search_facebook_group_posts(
         or not isinstance(max_group_queries, int)
         or not 0 <= max_group_queries <= 3
     ):
-        raise ValueError("O limite de consultas complementares deve estar entre 0 e 3.")
+        raise ValueError(
+            "O limite de consultas complementares deve estar entre 0 e 3."
+        )
+
+    _validate_municipality(municipality_name, state)
+
+    if max_group_queries == 0:
+        return FacebookPostSearchReport((), (), ())
+
+    # Valida e deduplica grupos antes de decidir a estratégia.
+    group_identifiers = []
+    seen_groups = set()
+
+    for group_url in group_urls:
+        identifier = facebook_group_identifier(group_url)
+
+        if identifier is None:
+            continue
+
+        key = identifier.casefold()
+
+        if key in seen_groups:
+            continue
+
+        seen_groups.add(key)
+        group_identifiers.append((group_url, identifier))
+
+    # Se não há grupo conhecido, usa uma consulta municipal alternativa.
+    if not group_identifiers:
+        query = build_facebook_municipality_posts_query(
+            municipality_name,
+            state,
+        )
+
+        matches, errors = _search_query(
+            search_engine,
+            query,
+            municipality_name,
+            state,
+            limit,
+        )
+
+        return FacebookPostSearchReport(
+            queries=(query,),
+            matches=tuple(matches),
+            errors=tuple(errors),
+        )
 
     queries = []
     matches = []
     errors = []
-    seen_groups = set()
     seen_urls = set()
 
-    for group_url in group_urls:
+    for group_url, group_identifier in group_identifiers:
         if len(queries) >= max_group_queries:
             break
-
-        group_identifier = facebook_group_identifier(group_url)
-
-        if group_identifier is None:
-            continue
-
-        group_key = group_identifier.casefold()
-
-        if group_key in seen_groups:
-            continue
-
-        seen_groups.add(group_key)
 
         query = build_facebook_group_posts_query(
             group_url,
@@ -237,45 +345,26 @@ def search_facebook_group_posts(
         )
         queries.append(query)
 
-        try:
-            results = search_engine.search(query, limit=limit)
-        except SearchProviderError as exc:
-            errors.append(
-                FacebookPostSearchError(
-                    query=query,
-                    message=str(exc),
-                )
-            )
-            continue
+        group_matches, group_errors = _search_query(
+            search_engine,
+            query,
+            municipality_name,
+            state,
+            limit,
+            expected_group=group_identifier,
+        )
 
-        for result in results:
-            result_url = getattr(result, "url", "")
+        errors.extend(group_errors)
 
-            if not is_facebook_group_post_permalink(
-                result_url,
-                expected_group=group_identifier,
-            ):
+        for match in group_matches:
+            if match.normalized_url in seen_urls:
                 continue
 
-            if result_url in seen_urls:
-                continue
-
-            seen_urls.add(result_url)
-
-            matches.append(
-                FacebookPostMatch(
-                    category="social:facebook_post",
-                    query=query,
-                    normalized_url=result_url,
-                    result=result,
-                    municipality=municipality_name,
-                    state=state.upper(),
-                )
-            )
+            seen_urls.add(match.normalized_url)
+            matches.append(match)
 
     return FacebookPostSearchReport(
         queries=tuple(queries),
         matches=tuple(matches),
         errors=tuple(errors),
-                      )
-  
+    )
