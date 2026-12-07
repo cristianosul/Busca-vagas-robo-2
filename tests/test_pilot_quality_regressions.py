@@ -163,3 +163,70 @@ def test_pilot_does_not_confirm_wrong_municipality():
 
     assert classification == "unverified"
     assert status == "NÃO CONFIRMADA COMO VAGA MUNICIPAL"
+
+
+from datetime import date
+
+from app.discovery_quality import assess_discovery
+from app.municipality_pilot import pilot_stale_after_days
+
+
+def test_social_sources_use_shorter_freshness_window():
+    assert pilot_stale_after_days("social:facebook_post") == 14
+    assert pilot_stale_after_days("social:facebook") == 14
+
+
+def test_non_social_sources_keep_existing_freshness_window():
+    assert pilot_stale_after_days("municipality:RS") == 45
+    assert pilot_stale_after_days("company:careers") == 45
+
+
+def test_social_post_older_than_fourteen_days_is_stale():
+    item = {
+        "title": "Vaga para auxiliar logístico em Caxias do Sul RS",
+        "url": (
+            "https://www.facebook.com/groups/123/posts/456"
+        ),
+        "snippet": (
+            "Publicado em 27/10/2026. "
+            "Estamos contratando. Caxias do Sul RS. "
+            "Envie seu currículo pelo WhatsApp."
+        ),
+    }
+
+    assessment = assess_discovery(
+        item,
+        municipality_name="Caxias do Sul",
+        state="RS",
+        today=date(2026, 12, 7),
+        stale_after_days=pilot_stale_after_days("social:facebook_post"),
+    )
+
+    assert assessment["result_type"] == "individual_vacancy"
+    assert assessment["location_status"] == "consistent"
+    assert assessment["date_status"] == "stale"
+
+
+def test_recent_social_post_within_fourteen_days_remains_recent():
+    item = {
+        "title": "Vaga para auxiliar logístico em Caxias do Sul RS",
+        "url": (
+            "https://www.facebook.com/groups/123/posts/456"
+        ),
+        "snippet": (
+            "Publicado em 01/12/2026. "
+            "Estamos contratando. Caxias do Sul RS. "
+            "Envie seu currículo pelo WhatsApp."
+        ),
+    }
+
+    assessment = assess_discovery(
+        item,
+        municipality_name="Caxias do Sul",
+        state="RS",
+        today=date(2026, 12, 7),
+        stale_after_days=pilot_stale_after_days("social:facebook_post"),
+    )
+
+    assert assessment["date_status"] == "recent"
+    
