@@ -805,12 +805,12 @@ class NationalDiscoveryCoordinator:
             raise ValueError(
                 "A consulta municipal ultrapassou o limite permitido."
             )
-              
+                 
         social_query = (
             'site:facebook.com inurl:posts '
             '("vaga para" OR "estamos contratando" OR "envie seu currículo") '
             '("local de trabalho" OR "bairro" OR "salário" OR "benefícios") '
-            f'"{name}" "{state}"'
+            f'"{name}" "{state}" -inurl:groups'
         )
 
         if len(social_query) > MAX_QUERY_LENGTH:
