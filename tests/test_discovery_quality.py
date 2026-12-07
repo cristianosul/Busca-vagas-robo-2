@@ -103,6 +103,31 @@ def test_facebook_post_url_is_individual_vacancy():
                "Envie seu currículo para a vaga.")
     assert result["result_type"] == "individual_vacancy"
 
+def test_facebook_sine_post_is_not_misclassified_as_statewide_news():
+    result = q(
+        "SINE divulga 120 vagas no estado do Rio Grande do Sul",
+        "https://facebook.com/groups/x/posts/123",
+        "Estamos contratando auxiliar. Vaga para Caxias do Sul, RS. "
+        "Envie seu currículo.",
+        "Caxias do Sul",
+        "RS",
+    )
+    assert result["result_type"] == "individual_vacancy"
+    assert result["location_status"] == "consistent"
+    assert result["decision"] == "review"
+
+def test_facebook_sine_post_without_individual_vacancy_signals_stays_social():
+    result = q(
+        "SINE oferece 120 vagas no estado do Rio Grande do Sul",
+        "https://facebook.com/groups/x/posts/124",
+        "Informações gerais sobre oportunidades divulgadas no estado.",
+        "Caxias do Sul",
+        "RS",
+    )
+    assert result["result_type"] == "social_post"
+    assert result["decision"] == "review"
+    
+
 def test_indeed_landing_page_is_national_aggregator_not_recife_vacancy():
     result = q("Busca grátis de vagas de emprego | Indeed", "https://www.indeed.com/",
                "Vagas em Recife, PE, São Paulo, SP e Caruaru, PE.")
