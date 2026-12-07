@@ -1080,6 +1080,10 @@ def test_search_municipality_executes_general_and_facebook_queries(fake_engine_c
     assert all(call[1] == 10 for call in engine.calls)    
     assert "site:facebook.com inurl:posts" in report.queries[1]
     assert "site:facebook.com/groups" not in report.queries[1]
+    assert '"vaga para"' in report.queries[1]
+    assert '"local de trabalho"' in report.queries[1]
+    assert '"bairro"' in report.queries[1]
+    
 
 def test_search_municipality_records_facebook_category_and_location(
     fake_engine_class,
@@ -1089,12 +1093,12 @@ def test_search_municipality_records_facebook_category_and_location(
         "name": "Aceguá",
         "state": "RS",
     }
-        
+            
     social_query = (
         'site:facebook.com inurl:posts '
-        '("vaga" OR "vagas" OR "estamos contratando" '
-        'OR "envie currículo") '
-        '"Aceguá" RS'
+        '("vaga para" OR "estamos contratando" OR "envie seu currículo") '
+        '("local de trabalho" OR "bairro" OR "salário" OR "benefícios") '
+        '"Aceguá" "RS"'
     )
 
     result = make_result(
