@@ -3,6 +3,7 @@ from app.discovery_quality import (
     assess_discovery,
     result_matches_municipality,
 )
+from app.municipality_pilot import classify_pilot_result
 
 
 def test_social_vacancy_with_city_but_without_state_is_not_confirmed():
@@ -77,3 +78,88 @@ def test_generic_facebook_group_does_not_receive_job_post_flag():
         "group_may_contain_individual_vacancy_posts"
         not in assessment["flags"]
     )
+
+
+def _quality(date_status):
+    return {
+        "result_type": "individual_vacancy",
+        "location_status": "consistent",
+        "date_status": date_status,
+    }
+
+
+def _valid_local_vacancy():
+    return {
+        "title": "Estamos contratando auxiliar",
+        "url": "https://www.facebook.com/groups/123/posts/456",
+        "snippet": (
+            "Vaga para auxiliar em Caxias do Sul, RS. "
+            "Envie seu currículo."
+        ),
+    }
+
+
+def test_pilot_counts_recent_local_vacancy_as_current():
+    status, classification = classify_pilot_result(
+        _valid_local_vacancy(),
+        _quality("recent"),
+        "Caxias do Sul",
+        "RS",
+    )
+
+    assert classification == "current"
+    assert "VAGA RECENTE" in status
+
+
+def test_pilot_keeps_unknown_date_for_review_but_not_as_current():
+    status, classification = classify_pilot_result(
+        _valid_local_vacancy(),
+        _quality("unknown"),
+        "Caxias do Sul",
+        "RS",
+    )
+
+    assert classification == "date_unknown"
+    assert "DATA NÃO COMPROVADA" in status
+
+
+def test_pilot_does_not_count_stale_vacancy_as_current():
+    status, classification = classify_pilot_result(
+        _valid_local_vacancy(),
+        _quality("stale"),
+        "Caxias do Sul",
+        "RS",
+    )
+
+    assert classification == "stale"
+    assert "DATA ANTIGA" in status
+
+
+def test_pilot_does_not_count_future_date_as_current():
+    status, classification = classify_pilot_result(
+        _valid_local_vacancy(),
+        _quality("invalid_future"),
+        "Caxias do Sul",
+        "RS",
+    )
+
+    assert classification == "future"
+    assert "FUTURA INVÁLIDA" in status
+
+
+def test_pilot_does_not_confirm_wrong_municipality():
+    item = {
+        "title": "Estamos contratando vendedor",
+        "url": "https://empresa.example/vagas/123",
+        "snippet": "Vaga para vendedor em Piracicaba, SP.",
+    }
+
+    status, classification = classify_pilot_result(
+        item,
+        _quality("recent"),
+        "Caxias do Sul",
+        "RS",
+    )
+
+    assert classification == "unverified"
+    assert status == "NÃO CONFIRMADA COMO VAGA MUNICIPAL"
