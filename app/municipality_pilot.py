@@ -116,6 +116,37 @@ def main() -> int:
                 municipality,
                 limit_per_query=RESULTS_PER_QUERY,
             )
+
+            # Usa páginas de grupos somente como pistas para uma pesquisa
+            # complementar de publicações individuais.
+            group_urls = [
+                _value(_value(match, "result", {}), "url")
+                for match in report.matches
+                if _value(match, "category") == "social:facebook"
+            ]
+
+            social_report = search_facebook_group_posts(
+                coordinator.search_engine,
+                group_urls,
+                municipality.name,
+                municipality.state,
+                limit=RESULTS_PER_QUERY,
+                max_group_queries=1,
+            )
+
+            pilot_matches = list(report.matches)
+            pilot_matches.extend(social_report.matches)
+
+            query_count = len(report.queries) + len(social_report.queries)
+            total_queries += query_count
+            total_matches += len(pilot_matches)
+
+            print(f"  Consultas executadas: {query_count}")
+            print(f"  Resultados encontrados: {len(pilot_matches)}")
+            print(
+                "  Publicações individuais encontradas na busca complementar: "
+                f"{len(social_report.matches)}"
+            ) 
             query_count = len(report.queries)
             total_queries += query_count
             total_matches += len(report.matches)
