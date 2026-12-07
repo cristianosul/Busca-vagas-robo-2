@@ -46,6 +46,29 @@ PILOT_MUNICIPALITY_CODES = (
 RESULTS_PER_QUERY = 3
 MAX_COMPLEMENTARY_GROUP_QUERIES = 1
 
+# Publicações em redes sociais envelhecem mais rapidamente.
+# Mantemos uma janela menor para não contar anúncios antigos como atuais.
+SOCIAL_STALE_AFTER_DAYS = 14
+
+# Para as demais fontes, preservamos a janela já utilizada pelo projeto.
+DEFAULT_STALE_AFTER_DAYS = 45
+
+
+def pilot_stale_after_days(category):
+    """
+    Retorna a janela de atualidade conforme a categoria da descoberta.
+
+    Redes sociais: 14 dias.
+    Demais fontes: 45 dias.
+    """
+    if (
+        isinstance(category, str)
+        and category.strip().lower().startswith("social:")
+    ):
+        return SOCIAL_STALE_AFTER_DAYS
+
+    return DEFAULT_STALE_AFTER_DAYS
+
 
 def _value(obj, name, default=""):
     """Lê um campo tanto de dataclasses quanto de dicionários."""
@@ -79,7 +102,6 @@ def classify_pilot_result(
 
     A confirmação de oportunidade atual exige também data recente.
     """
-
     location_confirmed = result_matches_municipality(
         result,
         municipality_name,
@@ -180,6 +202,10 @@ def main() -> int:
         "a grupo do Facebook por município."
     )
     print("Limite total: até 15 consultas.")
+    print(
+        f"Atualidade: redes sociais até {SOCIAL_STALE_AFTER_DAYS} dias; "
+        f"demais fontes até {DEFAULT_STALE_AFTER_DAYS} dias."
+    )
     print("Persistência: NÃO")
     print("Extração automática: NÃO")
     print("Criação de candidatos: NÃO")
@@ -238,12 +264,20 @@ def main() -> int:
             for index, match in enumerate(pilot_matches, start=1):
                 result = _value(match, "result", {})
                 payload = _result_payload(result)
+                category = _value(match, "category")
+
+                # A janela de atualidade é escolhida pela categoria.
+                stale_after_days = pilot_stale_after_days(category)
 
                 quality = assess_discovery(
                     payload,
                     municipality_name=municipality.name,
                     state=municipality.state,
+                    stale_after_days=stale_after_days,
                 )
+
+                # Registra a regra aplicada para facilitar auditoria.
+                quality["stale_after_days"] = stale_after_days
 
                 status, classification = classify_pilot_result(
                     payload,
@@ -270,7 +304,7 @@ def main() -> int:
                     "result_number": index,
                     "status": status,
                     "classification": classification,
-                    "category": _value(match, "category"),
+                    "category": category,
                     "query": _value(match, "query"),
                     "normalized_url": _value(match, "normalized_url"),
                     "title": payload["title"],
