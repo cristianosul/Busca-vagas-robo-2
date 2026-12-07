@@ -6,6 +6,7 @@ import pytest
 from app.search_engine import SearchProviderError
 from app.social_discovery import (
     build_facebook_group_posts_query,
+    build_facebook_municipality_posts_query,
     facebook_group_identifier,
     is_facebook_group_post_permalink,
     search_facebook_group_posts,
@@ -27,7 +28,11 @@ class FakeSearchEngine:
         return response
 
 
-def result(url, title="Vaga", snippet="Contratando auxiliar em Caxias do Sul RS"):
+def result(
+    url,
+    title="Vaga",
+    snippet="Contratando auxiliar em Caxias do Sul RS",
+):
     return SimpleNamespace(
         url=url,
         title=title,
@@ -106,6 +111,26 @@ def test_build_query_rejects_invalid_group():
             "Caxias do Sul",
             "RS",
         )
+
+
+def test_build_municipality_query_without_known_group():
+    query = build_facebook_municipality_posts_query(
+        "Rio Branco",
+        "AC",
+    )
+
+    assert "site:facebook.com/groups/" in query
+    assert '"Rio Branco"' in query
+    assert '"AC"' in query
+    assert len(query) <= 300
+
+
+def test_build_municipality_query_rejects_invalid_municipality():
+    with pytest.raises(ValueError):
+        build_facebook_municipality_posts_query("", "AC")
+
+    with pytest.raises(ValueError):
+        build_facebook_municipality_posts_query("Rio Branco", "ABC")
 
 
 def test_search_returns_only_individual_posts_from_expected_group():
@@ -217,6 +242,108 @@ def test_search_does_not_query_when_group_limit_is_zero():
         ["https://facebook.com/groups/123456"],
         "Caxias do Sul",
         "RS",
+        max_group_queries=0,
+    )
+
+    assert engine.calls == []
+    assert report.queries == ()
+    assert report.matches == ()
+
+
+def test_search_uses_municipality_fallback_when_no_group_is_known():
+    query = build_facebook_municipality_posts_query(
+        "Rio Branco",
+        "AC",
+    )
+
+    expected = result(
+        "https://www.facebook.com/groups/123456/posts/987654/"
+    )
+
+    engine = FakeSearchEngine({
+        query: [
+            result("https://www.facebook.com/groups/123456"),
+            expected,
+            result("https://example.com/vaga"),
+        ],
+    })
+
+    report = search_facebook_group_posts(
+        engine,
+        [],
+        "Rio Branco",
+        "AC",
+        limit=3,
+    )
+
+    assert len(engine.calls) == 1
+    assert len(report.queries) == 1
+    assert len(report.matches) == 1
+    assert report.matches[0].result is expected
+    assert report.matches[0].municipality == "Rio Branco"
+    assert report.matches[0].state == "AC"
+
+
+def test_search_uses_fallback_when_all_group_urls_are_invalid():
+    query = build_facebook_municipality_posts_query(
+        "Recife",
+        "PE",
+    )
+
+    expected = result(
+        "https://www.facebook.com/groups/123456/posts/987654/"
+    )
+
+    engine = FakeSearchEngine({
+        query: [expected],
+    })
+
+    report = search_facebook_group_posts(
+        engine,
+        [
+            "https://facebook.com/groups/123/posts/456",
+            "https://example.com/groups/999",
+        ],
+        "Recife",
+        "PE",
+    )
+
+    assert len(engine.calls) == 1
+    assert len(report.matches) == 1
+    assert report.matches[0].result is expected
+
+
+def test_search_fallback_records_provider_error():
+    query = build_facebook_municipality_posts_query(
+        "Brasília",
+        "DF",
+    )
+
+    engine = FakeSearchEngine({
+        query: SearchProviderError("Tavily indisponível"),
+    })
+
+    report = search_facebook_group_posts(
+        engine,
+        [],
+        "Brasília",
+        "DF",
+    )
+
+    assert len(report.queries) == 1
+    assert report.matches == ()
+    assert len(report.errors) == 1
+    assert "Tavily indisponível" in report.errors[0].message
+
+
+def test_search_fallback_respects_zero_query_limit():
+    engine = FakeSearchEngine()
+
+    report = search_facebook_group_posts(
+        engine,
+        [],
+        "Rio Branco",
+        "AC",
         max_group_queries=0,
     )
 
