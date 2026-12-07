@@ -154,7 +154,7 @@ def main() -> int:
             print(f"  Consultas executadas: {query_count}")
             print(f"  Resultados encontrados: {len(report.matches)}")
 
-            for index, match in enumerate(report.matches, start=1):
+            for index, match in enumerate(pilot_matches, start=1):
                 result = _value(match, "result", {})
                 payload = _result_payload(result)
 
