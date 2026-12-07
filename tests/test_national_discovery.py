@@ -1094,12 +1094,12 @@ def test_search_municipality_records_facebook_category_and_location(
         "name": "Aceguá",
         "state": "RS",
     }
-            
+             
     social_query = (
         'site:facebook.com inurl:posts '
         '("vaga para" OR "estamos contratando" OR "envie seu currículo") '
         '("local de trabalho" OR "bairro" OR "salário" OR "benefícios") '
-        '"Aceguá" "RS"'
+        '"Aceguá" "RS" -inurl:groups'
     )
 
     result = make_result(
