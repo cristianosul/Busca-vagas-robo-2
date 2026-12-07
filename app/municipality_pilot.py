@@ -17,6 +17,7 @@ import json
 import os
 import sys
 
+from app.social_discovery import search_facebook_group_posts
 from app.discovery_quality import assess_discovery, result_matches_municipality
 from app.national_discovery import (
     NationalDiscoveryCoordinator,
