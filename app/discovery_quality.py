@@ -117,8 +117,8 @@ def classify_type(title, url, snippet):
     text = plain(f"{title} {snippet}")
     host = (urlsplit(url).hostname or "").lower()
     path = (urlsplit(url).path or "").lower()
-    # A página principal de um grupo do Facebook continua sendo um grupo,
-    # mesmo quando a descrição contém palavras associadas a notícias.
+
+    # Uma página de grupo continua sendo grupo, não uma publicação individual.
     if (
         host.endswith("facebook.com")
         and "/groups/" in path
@@ -129,21 +129,8 @@ def classify_type(title, url, snippet):
     if host == "hpg.com.br" or host.endswith(".hpg.com.br"):
         return "generic_page"
 
-    if _looks_like_statewide_sine_news(text):
-        return "news"
-
-    if _is_job_listing_path(host, path):
-        return "job_listing"
-
-    news_cues = (
-        "noticia", "reportagem", "jornal", "saiba como", "segundo a",
-        "mil vagas", "mil oportunidades", "mais de ", "materia publicada",
-        "nesta sexta", "nesta terca", "para esta terca",
-        "disponiveis nas agencias",
-    )
-    if any(cue in text for cue in news_cues):
-        return "news"
-
+    # Identifica redes sociais antes das regras genéricas de notícias.
+    # Isso evita classificar publicações individuais como notícias estaduais.
     if _is_social_host(host):
         is_group = (
             host.endswith("facebook.com")
@@ -160,6 +147,21 @@ def classify_type(title, url, snippet):
             if _has_individual_vacancy_signals(text)
             else "social_post"
         )
+
+    if _looks_like_statewide_sine_news(text):
+        return "news"
+
+    if _is_job_listing_path(host, path):
+        return "job_listing"
+
+    news_cues = (
+        "noticia", "reportagem", "jornal", "saiba como", "segundo a",
+        "mil vagas", "mil oportunidades", "mais de ",
+        "materia publicada", "nesta sexta", "nesta terca",
+        "para esta terca", "disponiveis nas agencias",
+    )
+    if any(cue in text for cue in news_cues):
+        return "news"
 
     if host == "gov.br" or host.endswith(".gov.br") or _official_state_host(host):
         return "institutional_portal"
