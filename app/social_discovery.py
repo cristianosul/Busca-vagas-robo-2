@@ -9,6 +9,7 @@ podem ser retornadas como publicações.
 import re
 from dataclasses import dataclass
 from urllib.parse import urlsplit
+from app.discovery_quality import plain
 
 from app.search_engine import (
     MAX_QUERY_LENGTH,
@@ -37,6 +38,8 @@ class FacebookPostMatch:
     result: SearchResult
     municipality: str
     state: str
+    context_match: bool | None = None
+    context_evidence: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
