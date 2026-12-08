@@ -391,15 +391,36 @@ def main() -> int:
                 municipality.state,
             )
 
-            social_report = search_facebook_group_posts(
-                coordinator.search_engine,
-                group_urls,
-                municipality.name,
-                municipality.state,
-                limit=RESULTS_PER_QUERY,
-                max_group_queries=MAX_COMPLEMENTARY_GROUP_QUERIES,
-            )
+            selected_group_context = None
 
+if group_urls:
+    selected_group_context = next(
+        (
+            item
+            for item in group_preview_records
+            if item["group_url"] == group_urls[0]
+            and item["quality"]["candidate_for_manual_review"]
+        ),
+        None,
+    )
+
+post_context = None
+
+if selected_group_context:
+    post_context = {
+        "author": selected_group_context["preview"].author,
+        "text": selected_group_context["preview"].text,
+    }
+
+social_report = search_facebook_group_posts(
+    coordinator.search_engine,
+    group_urls,
+    municipality.name,
+    municipality.state,
+    limit=RESULTS_PER_QUERY,
+    max_group_queries=MAX_COMPLEMENTARY_GROUP_QUERIES,
+    post_context=post_context,
+)
             pilot_matches = list(report.matches)
             pilot_matches.extend(social_report.matches)
 
