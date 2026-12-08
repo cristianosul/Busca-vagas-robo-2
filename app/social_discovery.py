@@ -20,6 +20,14 @@ from app.search_engine import (
 MAX_GROUP_QUERIES_PER_MUNICIPALITY = 1
 MAX_GROUP_IDENTIFIER_LENGTH = 100
 
+_CONTEXT_STOPWORDS = {
+    "vaga", "vagas", "para", "com", "uma", "um", "de", "do", "da",
+    "dos", "das", "em", "no", "na", "nos", "nas", "e", "ou",
+    "por", "seu", "sua", "envie", "enviar", "curriculo",
+    "estamos", "contratando", "empresa", "local", "cidade",
+    "caxias", "sul", "rs", "sp", "pe", "ac", "df",
+}
+
 
 @dataclass(frozen=True)
 class FacebookPostMatch:
@@ -140,12 +148,56 @@ def _validate_municipality(municipality_name, state):
         raise ValueError("UF inválida.")
 
 
+def _context_search_terms(post_context):
+    """Extrai autor e termos distintivos sem copiar o texto inteiro da vaga."""
+
+    if post_context is None:
+        return ()
+
+    if not isinstance(post_context, dict):
+        raise ValueError("O contexto da publicação deve ser um dicionário.")
+
+    author = post_context.get("author", "")
+    text = post_context.get("text", "")
+
+    if not isinstance(author, str) or not isinstance(text, str):
+        raise ValueError("Autor e texto do contexto precisam ser textos.")
+
+    terms = []
+
+    author = " ".join(author.split()).strip()
+    if author:
+        terms.append(f'"{author[:70]}"')
+
+    words = re.findall(r"[A-Za-zÀ-ÿ0-9]+", text)
+    distinctive = []
+
+    for word in words:
+        normalized = word.casefold()
+        if normalized in _CONTEXT_STOPWORDS:
+            continue
+        if len(normalized) < 3:
+            continue
+        if normalized not in {item.casefold() for item in distinctive}:
+            distinctive.append(word)
+
+        if len(distinctive) >= 3:
+            break
+
+    if distinctive:
+        terms.append('"' + " ".join(distinctive) + '"')
+
+    return tuple(terms)
+
+
 def build_facebook_group_posts_query(
     group_url,
     municipality_name,
     state,
+    *,
+    post_context=None,
 ):
-    """Monta consulta direcionada a um grupo específico."""
+    """Monta consulta direcionada ao grupo e, se possível, a uma prévia."""
 
     group_identifier = facebook_group_identifier(group_url)
 
@@ -156,11 +208,25 @@ def build_facebook_group_posts_query(
 
     _validate_municipality(municipality_name, state)
 
-    query = (
+    base = (
         f'site:facebook.com/groups/{group_identifier}/posts '
-        f'"{municipality_name.strip()}" "{state.strip().upper()}" '
+        f'"{municipality_name.strip()}" "{state.strip().upper()}"'
+    )
+
+    context_terms = _context_search_terms(post_context)
+    vacancy_terms = (
         '("vaga para" OR "estamos contratando" OR "envie seu currículo")'
     )
+
+    # Reserva espaço para os termos específicos sem ultrapassar o limite.
+    query = base
+
+    for term in context_terms:
+        candidate = f"{query} {term}"
+        if len(candidate) + len(vacancy_terms) + 1 <= MAX_QUERY_LENGTH:
+            query = candidate
+
+    query = f"{query} {vacancy_terms}"
 
     if len(query) > MAX_QUERY_LENGTH:
         raise ValueError(
@@ -254,13 +320,15 @@ def search_facebook_group_posts(
     *,
     limit=3,
     max_group_queries=MAX_GROUP_QUERIES_PER_MUNICIPALITY,
+    post_context=None,
 ):
     """Pesquisa publicações individuais com limite rígido de consultas.
 
     Se houver grupo conhecido, pesquisa dentro dele.
     Se não houver grupo conhecido, faz uma busca municipal alternativa.
 
-    Nunca retorna páginas-base de grupos como publicações individuais.
+    O contexto opcional restringe a pesquisa a uma prévia específica.
+    O contexto nunca é usado para inventar URL ou confirmar data.
     """
 
     if isinstance(group_urls, str):
@@ -290,7 +358,6 @@ def search_facebook_group_posts(
     if max_group_queries == 0:
         return FacebookPostSearchReport((), (), ())
 
-    # Valida e deduplica grupos antes de decidir a estratégia.
     group_identifiers = []
     seen_groups = set()
 
@@ -308,7 +375,6 @@ def search_facebook_group_posts(
         seen_groups.add(key)
         group_identifiers.append((group_url, identifier))
 
-    # Se não há grupo conhecido, usa uma consulta municipal alternativa.
     if not group_identifiers:
         query = build_facebook_municipality_posts_query(
             municipality_name,
@@ -342,6 +408,7 @@ def search_facebook_group_posts(
             group_url,
             municipality_name,
             state,
+            post_context=post_context,
         )
         queries.append(query)
 
