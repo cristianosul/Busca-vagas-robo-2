@@ -350,3 +350,47 @@ def test_search_fallback_respects_zero_query_limit():
     assert engine.calls == []
     assert report.queries == ()
     assert report.matches == ()
+
+
+def test_group_query_uses_author_and_specific_post_terms():
+    query = build_facebook_group_posts_query(
+        "https://facebook.com/groups/123456",
+        "Caxias do Sul",
+        "RS",
+        post_context={
+            "author": "Gabriela Nery",
+            "text": (
+                "Vaga Motorista CNH Categoria B "
+                "Grupo Pacaembu Autopeças Caxias do Sul RS"
+            ),
+        },
+    )
+
+    assert '"Gabriela Nery"' in query
+    assert "Motorista" in query
+    assert "Caxias do Sul" in query
+    assert '"RS"' in query
+    assert len(query) <= 300
+
+
+def test_group_query_without_context_keeps_compatible_behavior():
+    query = build_facebook_group_posts_query(
+        "https://facebook.com/groups/123456",
+        "Caxias do Sul",
+        "RS",
+    )
+
+    assert "Caxias do Sul" in query
+    assert '"RS"' in query
+    assert "estamos contratando" in query
+    assert len(query) <= 300
+
+
+def test_group_query_rejects_invalid_post_context():
+    with pytest.raises(ValueError):
+        build_facebook_group_posts_query(
+            "https://facebook.com/groups/123456",
+            "Caxias do Sul",
+            "RS",
+            post_context="texto inválido",
+        )
