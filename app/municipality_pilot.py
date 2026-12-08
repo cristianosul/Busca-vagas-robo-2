@@ -1,14 +1,9 @@
-"""
-Piloto controlado de descoberta municipal do Busca Vagas — Robô 2.
+"""Piloto controlado de descoberta municipal do Busca Vagas — Robô 2.
 
 Executa cinco municípios, um por grande região do Brasil, com até
-3 consultas por município e até 3 resultados por consulta.
-
-Também executa no máximo uma consulta complementar por município
-para localizar permalinks de publicações individuais dentro de grupos
-públicos do Facebook. Quando o snippet da página do grupo contém vários
-posts estruturados com autor e data, cada prévia é separada e avaliada
-individualmente, sem inventar um permalink.
+3 consultas por município e até 3 resultados por consulta. Executa no máximo
+uma consulta complementar por município para localizar permalinks individuais
+em grupos públicos do Facebook.
 
 MODO SOMENTE LEITURA:
 - consulta o Tavily;
@@ -56,8 +51,6 @@ PILOT_MUNICIPALITY_CODES = (
 
 RESULTS_PER_QUERY = 3
 MAX_COMPLEMENTARY_GROUP_QUERIES = 1
-
-# Publicações em redes sociais envelhecem mais rapidamente.
 SOCIAL_STALE_AFTER_DAYS = 14
 DEFAULT_STALE_AFTER_DAYS = 45
 
@@ -89,51 +82,28 @@ def _result_payload(result):
     }
 
 
-def classify_pilot_result(
-    result,
-    quality,
-    municipality_name,
-    state,
-):
+def classify_pilot_result(result, quality, municipality_name, state):
     """Classifica o resultado sem confundir localização com atualidade."""
     location_confirmed = result_matches_municipality(
         result,
         municipality_name,
         state,
     )
-
     if not location_confirmed:
-        return (
-            "NÃO CONFIRMADA COMO VAGA MUNICIPAL",
-            "unverified",
-        )
+        return "NÃO CONFIRMADA COMO VAGA MUNICIPAL", "unverified"
 
     date_status = quality.get("date_status")
-
     if date_status == "recent":
-        return (
-            "MUNICIPAL CONFIRMADA — VAGA RECENTE (REVISÃO)",
-            "current",
-        )
-
+        return "MUNICIPAL CONFIRMADA — VAGA RECENTE (REVISÃO)", "current"
     if date_status == "unknown":
         return (
             "MUNICÍPIO E VAGA IDENTIFICADOS — DATA NÃO COMPROVADA (REVISÃO)",
             "date_unknown",
         )
-
     if date_status == "stale":
-        return (
-            "VAGA MUNICIPAL COM DATA ANTIGA — NÃO CONTAR COMO ATIVA",
-            "stale",
-        )
-
+        return "VAGA MUNICIPAL COM DATA ANTIGA — NÃO CONTAR COMO ATIVA", "stale"
     if date_status == "invalid_future":
-        return (
-            "DATA FUTURA INVÁLIDA — NÃO CONFIRMADA COMO ATUAL",
-            "future",
-        )
-
+        return "DATA FUTURA INVÁLIDA — NÃO CONFIRMADA COMO ATUAL", "future"
     return (
         "MUNICÍPIO E VAGA IDENTIFICADOS — DATA NÃO COMPROVADA (REVISÃO)",
         "date_unknown",
@@ -144,11 +114,9 @@ def collect_group_post_previews(matches, municipality_name, state):
     """Extrai e avalia separadamente posts visíveis nos snippets dos grupos."""
     records = []
     seen = set()
-
     for match in matches:
         if _value(match, "category") != "social:facebook":
             continue
-
         group_result = _value(match, "result", {})
         group_url = _value(group_result, "url")
         if facebook_group_identifier(group_url) is None:
@@ -161,9 +129,6 @@ def collect_group_post_previews(matches, municipality_name, state):
                 state=state,
                 stale_after_days=SOCIAL_STALE_AFTER_DAYS,
             )
-
-            # O relatório foca publicações com sinais de vaga e candidatura.
-            # Posts comuns do grupo não são apresentados como oportunidades.
             if not quality["vacancy_signals"]:
                 continue
 
@@ -176,24 +141,17 @@ def collect_group_post_previews(matches, municipality_name, state):
             if unique_key in seen:
                 continue
             seen.add(unique_key)
-
             records.append({
                 "group_url": group_url,
                 "group_title": _value(group_result, "title"),
                 "preview": preview,
                 "quality": quality,
             })
-
     return records
 
 
 def select_relevant_group_urls(matches, municipality_name, state):
-    """Escolhe o grupo mais útil para a única consulta complementar permitida.
-
-    A classificação dos posts do grupo define a prioridade. Se nenhum snippet
-    tiver posts estruturados, mantém um grupo válido como fallback. A página
-    do grupo nunca é tratada como permalink de uma publicação.
-    """
+    """Escolhe um único grupo com maior evidência útil para busca contextual."""
     candidates = []
     seen = set()
     city = plain(municipality_name)
@@ -205,11 +163,9 @@ def select_relevant_group_urls(matches, municipality_name, state):
     for position, match in enumerate(matches):
         if _value(match, "category") != "social:facebook":
             continue
-
         result = _value(match, "result", {})
         group_url = _value(result, "url")
-        group_id = facebook_group_identifier(group_url)
-        if group_id is None or group_url in seen:
+        if facebook_group_identifier(group_url) is None or group_url in seen:
             continue
         seen.add(group_url)
 
@@ -233,7 +189,6 @@ def select_relevant_group_urls(matches, municipality_name, state):
             )
             for preview in previews
         ]
-
         recent_local = sum(
             item["vacancy_signals"]
             and item["location_status"] == "consistent"
@@ -249,7 +204,6 @@ def select_relevant_group_urls(matches, municipality_name, state):
         job_language = any(term in normalized_group_text for term in (
             "vaga", "vagas", "emprego", "contratando", "oportunidade",
         ))
-
         score = (
             recent_local,
             local_candidates,
@@ -263,15 +217,68 @@ def select_relevant_group_urls(matches, municipality_name, state):
 
     if not candidates:
         return []
-
     candidates.sort(key=lambda item: item[0], reverse=True)
     return [candidates[0][1]]
+
+
+def select_group_post_context(group_preview_records, group_url):
+    """Retorna autor/texto de uma prévia elegível, sem transportar a data.
+
+    A prévia serve apenas para localizar o permalink. Sua data e sua
+    localidade não são usadas como evidência do conteúdo encontrado depois.
+    Só são elegíveis posts com sinais de vaga, cidade/UF consistentes e data
+    recente ou não comprovada. Posts antigos/futuros não orientam a busca.
+    """
+    eligible = []
+    for item in group_preview_records:
+        if item.get("group_url") != group_url:
+            continue
+        quality = item.get("quality") or {}
+        if not quality.get("vacancy_signals"):
+            continue
+        if quality.get("location_status") != "consistent":
+            continue
+        if quality.get("date_status") not in {"recent", "unknown"}:
+            continue
+        preview = item.get("preview")
+        if preview is None:
+            continue
+        eligible.append((
+            0 if quality.get("date_status") == "recent" else 1,
+            preview,
+        ))
+
+    if not eligible:
+        return None
+    eligible.sort(key=lambda pair: pair[0])
+    preview = eligible[0][1]
+    # Intencionalmente não inclui published_at nem qualquer campo de data.
+    return {
+        "author": preview.author,
+        "text": preview.text,
+    }
+
+
+def complementary_group_query_limit(group_preview_records, group_url, post_context):
+    """Evita busca genérica quando existe prévia mas nenhuma é elegível.
+
+    Se o grupo não trouxe prévia de vaga, a consulta genérica pode descobrir
+    outros posts. Se trouxe prévia(s), exige contexto elegível para relacionar
+    um permalink a elas; sem contexto, a consulta complementar é desativada.
+    """
+    has_vacancy_preview = any(
+        item.get("group_url") == group_url
+        and (item.get("quality") or {}).get("vacancy_signals")
+        for item in group_preview_records
+    )
+    if has_vacancy_preview and post_context is None:
+        return 0
+    return MAX_COMPLEMENTARY_GROUP_QUERIES
 
 
 def _group_preview_status(quality):
     """Texto de status que deixa explícita a falta de permalink individual."""
     classification = quality.get("classification")
-
     if classification == "possible_recent_needs_permalink":
         return (
             "POSSÍVEL VAGA RECENTE — CIDADE/UF NO POST; "
@@ -293,26 +300,16 @@ def main() -> int:
     if not os.getenv("TAVILY_API_KEY", "").strip():
         print("ERRO: TAVILY_API_KEY não configurada.", file=sys.stderr)
         return 2
-
     if os.getenv("PUBLISHING_ENABLED", "false").strip().lower() in {
         "1", "true", "yes", "on"
     }:
-        print(
-            "ERRO: o piloto exige PUBLISHING_ENABLED=false.",
-            file=sys.stderr,
-        )
+        print("ERRO: o piloto exige PUBLISHING_ENABLED=false.", file=sys.stderr)
         return 2
 
     # Este script não importa nem chama init_db, save_discovery_result
     # ou qualquer rotina de persistência.
-    catalog = {
-        item.code: item for item in load_brazilian_municipalities()
-    }
-
-    missing = [
-        code for code in PILOT_MUNICIPALITY_CODES if code not in catalog
-    ]
-
+    catalog = {item.code: item for item in load_brazilian_municipalities()}
+    missing = [code for code in PILOT_MUNICIPALITY_CODES if code not in catalog]
     if missing:
         print(
             f"ERRO: códigos ausentes no catálogo IBGE: {', '.join(missing)}",
@@ -323,7 +320,6 @@ def main() -> int:
     coordinator = NationalDiscoveryCoordinator(
         SearchEngine([TavilySearchProvider()])
     )
-
     total_queries = 0
     total_matches = 0
     total_current = 0
@@ -364,68 +360,49 @@ def main() -> int:
 
     for code in PILOT_MUNICIPALITY_CODES:
         municipality = catalog[code]
-
         print(
             f"Município: {municipality.name}/{municipality.state} "
             f"(IBGE {municipality.code})"
         )
-
         try:
             report = coordinator.search_municipality(
                 municipality,
                 limit_per_query=RESULTS_PER_QUERY,
             )
-
-            # Captura posts individuais que o Tavily incluiu no snippet das
-            # páginas de grupo. Cada bloco é avaliado isoladamente.
             group_preview_records = collect_group_post_previews(
                 report.matches,
                 municipality.name,
                 municipality.state,
             )
-
-            # Seleciona apenas um grupo para a busca adicional de permalinks.
             group_urls = select_relevant_group_urls(
                 report.matches,
                 municipality.name,
                 municipality.state,
             )
-
-            
-            selected_group_context = None
-
-            if group_urls:
-                selected_group_context = next(
-                    (
-                        item
-                        for item in group_preview_records
-                        if item["group_url"] == group_urls[0]
-                        and item["quality"]["candidate_for_manual_review"]
-                    ),
-                    None,
+            post_context = (
+                select_group_post_context(group_preview_records, group_urls[0])
+                if group_urls else None
+            )
+            complementary_query_limit = (
+                complementary_group_query_limit(
+                    group_preview_records,
+                    group_urls[0] if group_urls else None,
+                    post_context,
                 )
-
-            post_context = None
-
-            if selected_group_context:
-                post_context = {
-                    "author": selected_group_context["preview"].author,
-                    "text": selected_group_context["preview"].text,
-                }
-
+                if group_urls else MAX_COMPLEMENTARY_GROUP_QUERIES
+            )
             social_report = search_facebook_group_posts(
                 coordinator.search_engine,
                 group_urls,
                 municipality.name,
                 municipality.state,
                 limit=RESULTS_PER_QUERY,
-                max_group_queries=MAX_COMPLEMENTARY_GROUP_QUERIES,
+                max_group_queries=complementary_query_limit,
                 post_context=post_context,
             )
-            
+
             pilot_matches = list(report.matches)
             pilot_matches.extend(social_report.matches)
-
             query_count = len(report.queries) + len(social_report.queries)
             total_queries += query_count
             total_matches += len(pilot_matches)
@@ -444,6 +421,10 @@ def main() -> int:
             )
             if group_urls:
                 print(f"  Grupo selecionado para busca de permalinks: {group_urls[0]}")
+                print(
+                    "  Contexto de prévia usado na busca: "
+                    + ("SIM (autor/termos; data não transportada)" if post_context else "NÃO")
+                )
             else:
                 print("  Grupo selecionado para busca de permalinks: nenhum")
 
@@ -451,7 +432,6 @@ def main() -> int:
                 result = _value(match, "result", {})
                 payload = _result_payload(result)
                 category = _value(match, "category")
-
                 stale_after_days = pilot_stale_after_days(category)
                 quality = assess_discovery(
                     payload,
@@ -460,7 +440,6 @@ def main() -> int:
                     stale_after_days=stale_after_days,
                 )
                 quality["stale_after_days"] = stale_after_days
-
                 status, classification = classify_pilot_result(
                     payload,
                     quality,
@@ -495,6 +474,11 @@ def main() -> int:
                     "provider": payload["provider"],
                     "quality_assessment": quality,
                 }
+                if category == "social:facebook_post":
+                    record["context_match"] = _value(match, "context_match", None)
+                    record["context_evidence"] = list(
+                        _value(match, "context_evidence", ()) or ()
+                    )
                 print("  " + json.dumps(record, ensure_ascii=False))
 
             # Cada post extraído do snippet recebe avaliação própria. A URL
@@ -504,7 +488,6 @@ def main() -> int:
                 quality = item["quality"]
                 classification = quality["classification"]
                 status = _group_preview_status(quality)
-
                 if classification == "possible_recent_needs_permalink":
                     total_group_preview_recent += 1
                 elif classification == "possible_date_unknown_needs_permalink":
@@ -543,11 +526,9 @@ def main() -> int:
                     print(f"  AVISO na consulta: {error.message}")
             else:
                 print("  Erros de consulta: 0")
-
         except Exception as exc:
             total_errors += 1
             print(f"  ERRO no município: {type(exc).__name__}: {exc}")
-
         print("")
 
     print("RESUMO DO PILOTO")
@@ -573,18 +554,9 @@ def main() -> int:
         "Pré-vagas com data não comprovada e sem permalink individual: "
         f"{total_group_preview_unknown}"
     )
-    print(
-        "Posts extraídos com data antiga: "
-        f"{total_group_preview_stale}"
-    )
-    print(
-        "Posts extraídos com data futura inválida: "
-        f"{total_group_preview_future}"
-    )
-    print(
-        "Posts extraídos sem confirmação estrita de localidade: "
-        f"{total_group_preview_unverified}"
-    )
+    print(f"Posts extraídos com data antiga: {total_group_preview_stale}")
+    print(f"Posts extraídos com data futura inválida: {total_group_preview_future}")
+    print(f"Posts extraídos sem confirmação estrita de localidade: {total_group_preview_unverified}")
     print(f"Vagas municipais com data recente confirmada por permalink: {total_current}")
     print(f"Vagas municipais com data não comprovada por permalink: {total_date_unknown}")
     print(f"Vagas municipais com data antiga por permalink: {total_stale}")
@@ -596,7 +568,6 @@ def main() -> int:
     print("Fila de extração alterada: NÃO")
     print("Candidatos criados: NÃO")
     print("Publicação: DESATIVADA")
-
     return 1 if total_errors else 0
 
 
