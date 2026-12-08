@@ -91,6 +91,9 @@ def _is_job_listing_path(host, path):
     path = (path or "").lower()
     if not path or path == "/":
         return False
+    if _is_host_or_subdomain(host, "indeed.com"):
+        # Páginas /q-* do Indeed são pesquisas agregadas, não vagas individuais.
+        return path.startswith(("/q-", "/jobs"))
     if _is_host_or_subdomain(host, "bne.com.br"):
         return path.startswith(("/vagas-de-emprego", "/vagas/", "/busca"))
     if _is_host_or_subdomain(host, "infojobs.com.br"):
@@ -105,12 +108,39 @@ def _is_job_listing_path(host, path):
 def _looks_like_statewide_sine_news(text):
     normalized = plain(text)
     has_sine = bool(re.search(r"\b(?:sines?|sistema nacional de emprego|agencias? do sine)\b", normalized))
-    has_volume = bool(re.search(r"\b\d{2,}[.\d]*\s+(?:mil\s+)?(?:vagas|oportunidades|empregos)\b", normalized))
+    # Aceita volumes como "315 vagas" e "8,7 mil oportunidades".
+    has_volume = bool(re.search(
+        r"\b\d{1,3}(?:[.,]\d+)?\s*(?:mil\s+)?(?:vagas|oportunidades|empregos)\b",
+        normalized,
+    ))
     has_state = _text_state(normalized) is not None
     has_news_verb = any(term in normalized for term in (
         "contratam", "abrem", "oferecem", "disponibilizam", "tem", "ofertam",
     ))
     return has_sine and has_volume and has_state and has_news_verb
+
+
+def _looks_like_generic_employment_guide(text):
+    """Detecta páginas explicativas sobre o SINE, não anúncios de vagas."""
+    normalized = plain(text)
+    strong_phrases = (
+        "como se cadastrar e conseguir emprego",
+        "guia de enderecos e telefones",
+        "dicas para conseguir emprego",
+        "como funciona o sine",
+        "o que e o sine",
+    )
+    if any(phrase in normalized for phrase in strong_phrases):
+        return True
+
+    guide_signals = (
+        "resumo rapido",
+        "o que e o sine",
+        "enderecos e telefones",
+        "como se cadastrar",
+        "como conseguir emprego",
+    )
+    return sum(signal in normalized for signal in guide_signals) >= 2
 
 
 def classify_type(title, url, snippet):
@@ -127,6 +157,11 @@ def classify_type(title, url, snippet):
         return "job_group"
 
     if host == "hpg.com.br" or host.endswith(".hpg.com.br"):
+        return "generic_page"
+
+    # Guias de cadastro/endereços podem citar vagas e datas de inscrição,
+    # mas não são anúncios individuais nem listas oficiais verificáveis.
+    if _looks_like_generic_employment_guide(text):
         return "generic_page"
 
     # Identifica redes sociais antes das regras genéricas de notícias.
@@ -158,7 +193,9 @@ def classify_type(title, url, snippet):
         "noticia", "reportagem", "jornal", "saiba como", "segundo a",
         "mil vagas", "mil oportunidades", "mais de ",
         "materia publicada", "nesta sexta", "nesta terca",
-        "para esta terca", "disponiveis nas agencias",
+        "para esta terca", "nesta segunda", "nesta quarta",
+        "nesta quinta", "neste sabado", "neste domingo",
+        "na proxima semana", "disponiveis nas agencias",
     )
     if any(cue in text for cue in news_cues):
         return "news"
