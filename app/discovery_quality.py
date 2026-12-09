@@ -4,6 +4,8 @@ import unicodedata
 from datetime import date, timedelta
 from urllib.parse import urlsplit
 
+from app.ats_platforms import classify_ats_url
+
 UF_NAMES = {
     "AC":"acre","AL":"alagoas","AP":"amapa","AM":"amazonas","BA":"bahia",
     "CE":"ceara","DF":"distrito federal","ES":"espirito santo","GO":"goias",
@@ -92,7 +94,6 @@ def _is_job_listing_path(host, path):
     if not path or path == "/":
         return False
     if _is_host_or_subdomain(host, "indeed.com"):
-        # Páginas /q-* do Indeed são pesquisas agregadas, não vagas individuais.
         return path.startswith(("/q-", "/jobs"))
     if _is_host_or_subdomain(host, "bne.com.br"):
         return path.startswith(("/vagas-de-emprego", "/vagas/", "/busca"))
@@ -108,7 +109,6 @@ def _is_job_listing_path(host, path):
 def _looks_like_statewide_sine_news(text):
     normalized = plain(text)
     has_sine = bool(re.search(r"\b(?:sines?|sistema nacional de emprego|agencias? do sine)\b", normalized))
-    # Aceita volumes como "315 vagas" e "8,7 mil oportunidades".
     has_volume = bool(re.search(
         r"\b\d{1,3}(?:[.,]\d+)?\s*(?:mil\s+)?(?:vagas|oportunidades|empregos)\b",
         normalized,
@@ -132,7 +132,6 @@ def _looks_like_generic_employment_guide(text):
     )
     if any(phrase in normalized for phrase in strong_phrases):
         return True
-
     guide_signals = (
         "resumo rapido",
         "o que e o sine",
@@ -148,7 +147,6 @@ def classify_type(title, url, snippet):
     host = (urlsplit(url).hostname or "").lower()
     path = (urlsplit(url).path or "").lower()
 
-    # Uma página de grupo continua sendo grupo, não uma publicação individual.
     if (
         host.endswith("facebook.com")
         and "/groups/" in path
@@ -159,13 +157,18 @@ def classify_type(title, url, snippet):
     if host == "hpg.com.br" or host.endswith(".hpg.com.br"):
         return "generic_page"
 
-    # Guias de cadastro/endereços podem citar vagas e datas de inscrição,
-    # mas não são anúncios individuais nem listas oficiais verificáveis.
+    # Rotas estruturais de ATS têm precedência sobre textos genéricos dos
+    # resultados de busca: a landing page não é uma vaga, e a rota individual
+    # é um anúncio potencial que ainda depende da conferência de local/data.
+    ats_route = classify_ats_url(url)
+    if ats_route == "listing":
+        return "job_listing"
+    if ats_route == "individual":
+        return "individual_vacancy"
+
     if _looks_like_generic_employment_guide(text):
         return "generic_page"
 
-    # Identifica redes sociais antes das regras genéricas de notícias.
-    # Isso evita classificar publicações individuais como notícias estaduais.
     if _is_social_host(host):
         is_group = (
             host.endswith("facebook.com")
@@ -173,10 +176,8 @@ def classify_type(title, url, snippet):
         )
         if is_group and not _is_social_permalink(host, path, url):
             return "job_group"
-
         if not _is_social_permalink(host, path, url):
             return "social_profile"
-
         return (
             "individual_vacancy"
             if _has_individual_vacancy_signals(text)
@@ -230,7 +231,7 @@ def classify_type(title, url, snippet):
         return "individual_vacancy"
 
     return "generic_page"
-    
+
 
 def _text_state(text):
     """Identifica UF explicitamente apresentada como escopo da notícia/fonte."""
@@ -272,7 +273,9 @@ def geographic_scope(title, url, snippet, kind):
 def _explicit_other_ufs(text, target_state):
     found = set()
     patterns = (
-        rf"\b[\wÀ-ÿ][\wÀ-ÿ .'-]{{1,55}}?\s*(?:/|,|-)\s*({UF_PATTERN})\b",
+        # Exige barra, vírgula ou hífen separado por espaços. Sem essa
+        # distinção, palavras como "candidate-se" eram lidas como UF SE.
+        rf"\b[\wÀ-ÿ][\wÀ-ÿ .'-]{{1,55}}?\s*(?:/|,|\s+-\s+)\s*({UF_PATTERN})\b",
         rf"\b(?:local|endereco|endereço|📍)\s*[:\-]?\s*[\wÀ-ÿ][\wÀ-ÿ .'-]{{1,55}}?\s+({UF_PATTERN})\b",
     )
     for pattern in patterns:
@@ -305,7 +308,6 @@ def location_signal(text, municipality_name, target_state, *, kind="generic_page
         or re.search(rf"(?:[,/ -]){re.escape(state)}\b", text, re.I)
     )
 
-    # Grupos são classificados pelo nome do grupo, não por postagens de membros.
     if kind == "job_group":
         if has_target_city:
             return "consistent"
@@ -446,74 +448,41 @@ def _is_social_permalink(host, path, url=""):
     path = (path or "").lower()
 
     if host.endswith("facebook.com"):
-        return bool(re.search(
-            r"/(?:posts|videos|reel|permalink)/", path
-        )) or (
+        return bool(re.search(r"/(?:posts|videos|reel|permalink)/", path)) or (
             path.rstrip("/") == "/watch"
             and bool(re.search(r"(?:\?|&)v=", url))
         )
-
     if host.endswith("instagram.com"):
         return bool(re.match(r"/(?:p|reel|tv)/[^/]+", path))
-
     if host.endswith("linkedin.com"):
         return "/posts/" in path or "/feed/update/" in path
-
     if host.endswith("tiktok.com"):
         return bool(re.search(r"/video/\d+", path))
-
     if host.endswith(("x.com", "twitter.com")):
         return bool(re.search(r"/status/\d+", path))
-
     if host.endswith(("youtube.com", "youtu.be")):
         return path.startswith(("/watch", "/shorts/", "/live/")) or host == "youtu.be"
-
     if host.endswith("threads.net"):
         return bool(re.search(r"/post/[^/]+", path))
-
     if host.endswith(("t.me", "telegram.me")):
         return bool(re.search(r"/\d+$", path))
-
     return False
 
 
 def _has_individual_vacancy_signals(text):
     """Exige sinais de vaga e de candidatura ou condições."""
     normalized = plain(text)
-
     vacancy = any(term in normalized for term in (
-        "vaga",
-        "vagas",
-        "estamos contratando",
-        "contratando",
-        "oportunidade aberta",
-        "oportunidades abertas",
-        "processo seletivo",
+        "vaga", "vagas", "estamos contratando", "contratando",
+        "oportunidade aberta", "oportunidades abertas", "processo seletivo",
     ))
-
     application = any(term in normalized for term in (
-        "envie seu curriculo",
-        "enviar curriculo",
-        "encaminhe o curriculo",
-        "candidatar",
-        "candidate-se",
-        "curriculo para",
-        "whatsapp",
-        "e-mail",
-        "email",
-        "requisitos",
-        "salario",
-        "beneficios",
-        "experiencia",
-        "inscricoes ate",
-        "contratando",
-        "contrata",
-        "admissao",
-        "admissão",
+        "envie seu curriculo", "enviar curriculo", "encaminhe o curriculo",
+        "candidatar", "candidate-se", "curriculo para", "whatsapp", "e-mail",
+        "email", "requisitos", "salario", "beneficios", "experiencia",
+        "inscricoes ate", "contratando", "contrata", "admissao", "admissão",
     ))
-
     return vacancy and application
-    
 
 
 def result_matches_municipality(result, municipality_name, state):
@@ -538,18 +507,11 @@ def result_matches_municipality(result, municipality_name, state):
         for key in ("title", "snippet", "content", "description")
     )
     normalized = plain(text)
-
-    # A cidade precisa aparecer no próprio resultado.
     has_city = bool(re.search(rf"\b{re.escape(city)}\b", normalized))
-
-    # A UF precisa aparecer como sigla ou nome completo do estado.
     has_uf = bool(re.search(rf"\b{uf}\b", text, re.I))
     state_name = plain(UF_NAMES.get(uf, uf))
     if state_name != city:
-        has_uf = has_uf or bool(
-            re.search(rf"\b{re.escape(state_name)}\b", normalized)
-        )
-
+        has_uf = has_uf or bool(re.search(rf"\b{re.escape(state_name)}\b", normalized))
     if not has_city or not has_uf:
         return False
 
@@ -558,12 +520,12 @@ def result_matches_municipality(result, municipality_name, state):
         municipality_name=municipality_name.strip(),
         state=uf,
     )
-
     return (
         assessment.get("result_type") == "individual_vacancy"
         and assessment.get("location_status") == "consistent"
         and assessment.get("geographic_scope") not in {"state", "national"}
     )
+
 
 def assess_extraction_eligibility(
     discovery,
@@ -573,21 +535,13 @@ def assess_extraction_eligibility(
 ):
     """Decide se uma descoberta pode entrar na leitura automática de página.
 
-    A regra é deliberadamente conservadora: somente páginas HTTPS classificadas
-    como vaga individual podem entrar. Grupos/redes sociais, notícias, portais,
-    agências e páginas genéricas ficam fora. Sinais de localidade incompatível,
-    conteúdo misto, data vencida ou data futura também bloqueiam a extração.
-    Localidade/data não confirmadas não bloqueiam: a página original pode
-    trazer esses dados, que continuarão sem verificação até a triagem humana.
+    Somente páginas HTTPS classificadas como vaga individual podem entrar.
+    Grupos/redes sociais, notícias, portais, agências e páginas genéricas ficam
+    fora. Localidade/data não confirmadas continuam pendentes para a leitura e
+    revisão humana; dados incompatíveis, vencidos ou futuros bloqueiam.
     """
-    from urllib.parse import urlsplit
-
     if not isinstance(discovery, dict):
-        return {
-            "eligible": False,
-            "reasons": ["registro de descoberta inválido"],
-            "assessment": None,
-        }
+        return {"eligible": False, "reasons": ["registro de descoberta inválido"], "assessment": None}
 
     category = discovery.get("category")
     if isinstance(category, str) and category.strip().lower().startswith("unverified:"):
@@ -610,21 +564,13 @@ def assess_extraction_eligibility(
     if not isinstance(url, str) or not url.strip():
         url = discovery.get("normalized_url")
     if not isinstance(url, str) or not url.strip():
-        return {
-            "eligible": False,
-            "reasons": ["URL original ausente"],
-            "assessment": None,
-        }
+        return {"eligible": False, "reasons": ["URL original ausente"], "assessment": None}
 
     try:
         parsed = urlsplit(url.strip())
         host = parsed.hostname or ""
     except ValueError:
-        return {
-            "eligible": False,
-            "reasons": ["URL original inválida"],
-            "assessment": None,
-        }
+        return {"eligible": False, "reasons": ["URL original inválida"], "assessment": None}
 
     if parsed.scheme.lower() != "https" or not host or parsed.username or parsed.password:
         return {
@@ -642,20 +588,10 @@ def assess_extraction_eligibility(
     municipality_name = discovery.get("municipality_name")
     state = discovery.get("state")
     if not isinstance(municipality_name, str) or not municipality_name.strip():
-        return {
-            "eligible": False,
-            "reasons": ["município da pesquisa ausente"],
-            "assessment": None,
-        }
+        return {"eligible": False, "reasons": ["município da pesquisa ausente"], "assessment": None}
     if not isinstance(state, str) or not re.fullmatch(r"[A-Za-z]{2}", state):
-        return {
-            "eligible": False,
-            "reasons": ["UF da pesquisa inválida"],
-            "assessment": None,
-        }
+        return {"eligible": False, "reasons": ["UF da pesquisa inválida"], "assessment": None}
 
-    # A URL persistida é a identidade canônica. Mantemos result.url se houver
-    # um endereço explícito do provedor; o fallback cobre resultados antigos.
     result_for_assessment = dict(result)
     result_for_assessment["url"] = url.strip()
     assessment = assess_discovery(
@@ -676,8 +612,4 @@ def assess_extraction_eligibility(
     if assessment["date_status"] in {"stale", "invalid_future"}:
         reasons.append(f"data antiga ou futura: {assessment['date_status']}")
 
-    return {
-        "eligible": not reasons,
-        "reasons": reasons,
-        "assessment": assessment,
-    }
+    return {"eligible": not reasons, "reasons": reasons, "assessment": assessment}
