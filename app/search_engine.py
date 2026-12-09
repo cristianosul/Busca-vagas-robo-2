@@ -1,4 +1,3 @@
-
 import ipaddress
 import os
 import re
@@ -133,7 +132,6 @@ def normalize_search_url(url: str) -> str:
         query_parameters.append((key, value))
 
     normalized_query = urlencode(query_parameters)
-
     netloc = f"[{host}]" if ":" in host else host
 
     return urlunsplit((
@@ -157,10 +155,8 @@ class SearchResult:
     def __post_init__(self):
         if not isinstance(self.title, str):
             raise ValueError("O título precisa ser um texto.")
-
         if not isinstance(self.snippet, str):
             raise ValueError("A descrição precisa ser um texto.")
-
         if not isinstance(self.provider, str):
             raise ValueError("O provedor precisa ser um texto.")
 
@@ -170,21 +166,15 @@ class SearchResult:
 
         if not title:
             raise ValueError("O resultado precisa possuir um título.")
-
         if len(title) > MAX_TITLE_LENGTH:
             raise ValueError("Título do resultado muito longo.")
-
         if len(snippet) > MAX_SNIPPET_LENGTH:
             raise ValueError("Descrição do resultado muito longa.")
 
         object.__setattr__(self, "title", title)
         object.__setattr__(self, "snippet", snippet)
         object.__setattr__(self, "provider", provider)
-        object.__setattr__(
-            self,
-            "url",
-            normalize_search_url(self.url),
-        )
+        object.__setattr__(self, "url", normalize_search_url(self.url))
 
 
 class SearchProvider(Protocol):
@@ -192,12 +182,7 @@ class SearchProvider(Protocol):
 
     name: str
 
-    def search(
-        self,
-        query: str,
-        *,
-        limit: int,
-    ) -> Sequence[SearchResult]:
+    def search(self, query: str, *, limit: int) -> Sequence[SearchResult]:
         ...
 
 
@@ -208,23 +193,14 @@ class TavilySearchProvider:
 
     def __init__(self, api_key: str | None = None):
         self.api_key = (
-            api_key
-            if api_key is not None
-            else os.getenv("TAVILY_API_KEY", "")
+            api_key if api_key is not None else os.getenv("TAVILY_API_KEY", "")
         ).strip()
 
-    def search(
-        self,
-        query: str,
-        *,
-        limit: int,
-    ) -> Sequence[SearchResult]:
-
+    def search(self, query: str, *, limit: int) -> Sequence[SearchResult]:
         if not isinstance(query, str):
             raise ValueError("A pesquisa precisa ser um texto.")
 
         query = " ".join(query.split())
-
         if len(query) < 3 or len(query) > MAX_QUERY_LENGTH:
             raise ValueError("Texto de pesquisa fora do limite permitido.")
 
@@ -246,7 +222,6 @@ class TavilySearchProvider:
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
         }
-
         payload = {
             "query": query,
             "search_depth": "basic",
@@ -267,12 +242,10 @@ class TavilySearchProvider:
                     headers=headers,
                     json=payload,
                 )
-
         except httpx.TimeoutException as exc:
             raise SearchProviderError(
                 "O Tavily demorou demais para responder."
             ) from exc
-
         except httpx.RequestError as exc:
             raise SearchProviderError(
                 "Não foi possível conectar ao serviço de pesquisa."
@@ -282,22 +255,18 @@ class TavilySearchProvider:
             raise SearchProviderError(
                 "O Tavily retornou um redirecionamento inesperado."
             )
-
         if response.status_code in (401, 403):
             raise SearchProviderError(
                 "O Tavily recusou a autenticação. Verifique a chave API."
             )
-
         if response.status_code == 429:
             raise SearchProviderError(
                 "Limite de utilização do Tavily atingido."
             )
-
         if response.status_code >= 500:
             raise SearchProviderError(
                 "O serviço Tavily está temporariamente indisponível."
             )
-
         if response.status_code >= 400:
             raise SearchProviderError(
                 f"O Tavily retornou erro HTTP {response.status_code}."
@@ -316,28 +285,20 @@ class TavilySearchProvider:
             )
 
         raw_results = data.get("results")
-
         if not isinstance(raw_results, list):
             raise SearchProviderError(
                 "A resposta do Tavily não contém uma lista de resultados."
             )
 
         results = []
-
         for item in raw_results:
             if not isinstance(item, dict):
                 continue
-
             title = item.get("title")
             url = item.get("url")
             snippet = item.get("content", "")
-
-            if not isinstance(title, str):
+            if not isinstance(title, str) or not isinstance(url, str):
                 continue
-
-            if not isinstance(url, str):
-                continue
-
             if not isinstance(snippet, str):
                 snippet = ""
 
@@ -352,7 +313,6 @@ class TavilySearchProvider:
                 continue
 
             results.append(result)
-
             if len(results) >= limit:
                 break
 
@@ -362,41 +322,24 @@ class TavilySearchProvider:
 class SearchEngine:
     """Coordena provedores, valida resultados e remove duplicidades."""
 
-    def __init__(
-        self,
-        providers: Sequence[SearchProvider],
-    ):
+    def __init__(self, providers: Sequence[SearchProvider]):
         self.providers = tuple(providers)
 
-    def search(
-        self,
-        query: str,
-        limit: int = 10,
-    ) -> list[SearchResult]:
-
+    def search(self, query: str, limit: int = 10) -> list[SearchResult]:
         if not isinstance(query, str):
             raise ValueError("A pesquisa precisa ser um texto.")
 
         query = " ".join(query.split())
-
         if len(query) < 3:
             raise ValueError("A pesquisa precisa ter pelo menos 3 caracteres.")
-
         if len(query) > MAX_QUERY_LENGTH:
             raise ValueError("A pesquisa ultrapassou o limite permitido.")
-
         if not isinstance(limit, int) or isinstance(limit, bool):
             raise ValueError("O limite de resultados precisa ser inteiro.")
-
         if not 1 <= limit <= MAX_RESULTS:
-            raise ValueError(
-                f"O limite deve estar entre 1 e {MAX_RESULTS}."
-            )
-
+            raise ValueError(f"O limite deve estar entre 1 e {MAX_RESULTS}.")
         if not self.providers:
-            raise RuntimeError(
-                "Nenhum provedor de pesquisa foi configurado."
-            )
+            raise RuntimeError("Nenhum provedor de pesquisa foi configurado.")
 
         results = []
         seen_urls = set()
@@ -405,10 +348,8 @@ class SearchEngine:
 
         for provider in self.providers:
             remaining = limit - len(results)
-
             if remaining <= 0:
                 break
-
             try:
                 provider_results = provider.search(
                     query,
@@ -419,16 +360,11 @@ class SearchEngine:
                 continue
 
             successful_providers += 1
-
             for result in provider_results:
                 if not isinstance(result, SearchResult):
-                    raise TypeError(
-                        "O provedor retornou um resultado inválido."
-                    )
-
+                    raise TypeError("O provedor retornou um resultado inválido.")
                 if result.url in seen_urls:
                     continue
-
                 seen_urls.add(result.url)
 
                 if not result.provider:
@@ -438,9 +374,7 @@ class SearchEngine:
                         snippet=result.snippet,
                         provider=provider.name,
                     )
-
                 results.append(result)
-
                 if len(results) >= limit:
                     break
 
@@ -448,28 +382,28 @@ class SearchEngine:
             raise SearchProviderError(
                 "Todos os provedores de pesquisa falharam."
             ) from provider_errors[-1]
-
         return results
 
 
 def build_company_queries(company_name: str) -> list[str]:
-    """Gera pesquisas para localizar páginas oficiais de carreiras."""
+    """Gera quatro consultas para carreiras corporativas e ATS conhecidos.
 
+    Mantém quatro chamadas ao provedor por empresa; os nomes das plataformas
+    são distribuídos entre as consultas para ampliar a cobertura sem aumentar
+    o consumo de créditos do Tavily nesta etapa.
+    """
     if not isinstance(company_name, str):
         raise ValueError("O nome da empresa precisa ser um texto.")
 
     company_name = " ".join(company_name.split())
-
     if len(company_name) < 2:
         raise ValueError("Informe um nome de empresa válido.")
-
     if len(company_name) > 150:
         raise ValueError("Nome da empresa muito longo.")
 
     return [
-        f'"{company_name}" trabalhe conosco',
-        f'"{company_name}" carreiras vagas',
-        f'"{company_name}" oportunidades de emprego',
-        f'"{company_name}" página oficial de carreiras',
+        f'"{company_name}" trabalhe conosco site oficial carreiras',
+        f'"{company_name}" carreiras vagas Greenhouse Lever Ashby Gupy',
+        f'"{company_name}" oportunidades de emprego SmartRecruiters Workday Jobvite',
+        f'"{company_name}" página oficial de carreiras Workable Teamtailor Recruitee iCIMS',
     ]
-    
