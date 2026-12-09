@@ -17,6 +17,8 @@ import dns.exception
 import dns.resolver
 import httpx
 
+from app.ats_platforms import classify_ats_url
+
 
 USER_AGENT = "BuscaVagasBot/0.1 (+public job source discovery)"
 REQUEST_TIMEOUT = 15.0
@@ -57,6 +59,11 @@ CAREER_TERMS = (
     "jobs",
     "work-with-us",
     "join-us",
+    "open positions",
+    "open roles",
+    "job openings",
+    "ver vagas",
+    "oportunidades de emprego",
 )
 
 
@@ -78,8 +85,6 @@ def _wait_for_domain_rate_limit(host: str, deadline: float) -> None:
 
     host = _canonical_hostname(host)
 
-    # O lock permanece durante a espera para que duas threads não iniciem
-    # requisições simultâneas ao mesmo domínio.
     with _DOMAIN_RATE_LOCK:
         now = time.monotonic()
         last_request = _DOMAIN_LAST_REQUEST.get(host)
@@ -100,8 +105,6 @@ def _wait_for_domain_rate_limit(host: str, deadline: float) -> None:
             time.sleep(delay)
 
         _remaining_time(deadline)
-        # Registra somente quando a requisição está prestes a começar.
-        # Uma espera cancelada/expirada não deixa reserva pendente.
         _DOMAIN_LAST_REQUEST[host] = time.monotonic()
 
 
@@ -123,8 +126,6 @@ def _fetch_robots_policy(
         "",
     ))
 
-    # Argumentos posicionais mantêm compatibilidade com mocks simples
-    # usados nos testes, sem alterar a política aplicada à requisição.
     robots_text, _ = _fetch_checked_html(
         client,
         robots_url,
@@ -174,8 +175,6 @@ class _LinkParser(HTMLParser):
         if tag.lower() != "a":
             return
 
-        # Âncoras HTML aninhadas são inválidas. Fecha a anterior para
-        # impedir crescimento ilimitado da pilha em HTML malformado.
         self._save_current_anchor()
 
         if len(self.links) >= MAX_LINKS:
@@ -212,7 +211,6 @@ class _LinkParser(HTMLParser):
 
     def close(self):
         super().close()
-        # Aproveita links cujo fechamento não veio no HTML.
         self._save_current_anchor()
 
 
@@ -561,8 +559,21 @@ def _normalize_page_url(url: str) -> str:
 
 def _is_career_link(url: str, link_text: str) -> bool:
     searchable = f"{url} {link_text}".lower()
-
     return any(term in searchable for term in CAREER_TERMS)
+
+
+def _is_external_ats_career_link(url: str, link_text: str) -> bool:
+    """Aceita somente rotas de carreira/vaga em hosts ATS conhecidos.
+
+    O link é apenas descoberto aqui; sua página não é acessada nesta função.
+    Uma futura leitura continua obrigada a validar DNS, IP, HTTPS e robots.txt.
+    """
+    try:
+        parsed = _validate_public_https_url(url)
+    except (TypeError, ValueError):
+        return False
+
+    return classify_ats_url(url) is not None
 
 
 def _send_to_validated_ips(
@@ -574,16 +585,11 @@ def _send_to_validated_ips(
 ):
     """Tenta os IPs públicos previamente validados."""
 
-    # O intervalo é aplicado uma vez por requisição lógica, não uma vez
-    # para cada IP de fallback. Assim, falhas de conexão não geram espera
-    # artificial entre tentativas da mesma requisição.
     _wait_for_domain_rate_limit(host, deadline)
-
     last_error = None
 
     for ip in validated_ips:
         remaining = _remaining_time(deadline)
-
         pinned_url = _url_with_pinned_ip(url, ip)
 
         try:
@@ -609,7 +615,6 @@ def _send_to_validated_ips(
 
         try:
             return client.send(request, stream=True)
-
         except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
             last_error = exc
 
@@ -629,19 +634,12 @@ def _fetch_checked_html(
     dns_cache: dict[str, list[str]] | None = None,
     robots_policy: RobotFileParser | None = None,
 ) -> tuple[str, str]:
-    """
-    Busca HTML seguindo redirecionamentos manualmente.
-
-    Valida o domínio e o DNS antes de cada requisição.
-    Conecta usando IPs públicos previamente validados,
-    preservando o Host e o SNI do domínio original.
-    """
+    """Busca HTML seguindo redirects manuais e validando DNS antes de cada GET."""
 
     current_url = initial_url
 
     for redirect_count in range(MAX_REDIRECTS + 1):
         _remaining_time(deadline)
-
         parsed = _validate_public_https_url(current_url)
         host = _canonical_hostname(parsed.hostname)
 
@@ -674,7 +672,6 @@ def _fetch_checked_html(
                 deadline,
             )
         ) as response:
-
             if response.is_redirect:
                 if redirect_count >= MAX_REDIRECTS:
                     raise ValueError(
@@ -682,24 +679,16 @@ def _fetch_checked_html(
                     )
 
                 location = response.headers.get("location")
-
                 if not location:
                     raise ValueError(
                         "Redirecionamento sem endereço de destino."
                     )
 
                 next_url = urljoin(current_url, location)
-
                 next_parsed = _validate_public_https_url(next_url)
+                next_host = _canonical_hostname(next_parsed.hostname)
 
-                next_host = _canonical_hostname(
-                    next_parsed.hostname
-                )
-
-                if not _allowed_redirect_host(
-                    next_host,
-                    official_host,
-                ):
+                if not _allowed_redirect_host(next_host, official_host):
                     raise ValueError(
                         "O site tentou redirecionar para "
                         "outro domínio. Acesso bloqueado."
@@ -712,13 +701,8 @@ def _fetch_checked_html(
                 return "", current_url
 
             response.raise_for_status()
-
             _remaining_time(deadline)
-
-            content_type = response.headers.get(
-                "content-type",
-                "",
-            ).lower()
+            content_type = response.headers.get("content-type", "").lower()
 
             if (
                 expected_content_type is not None
@@ -730,26 +714,15 @@ def _fetch_checked_html(
 
             chunks = []
             total_bytes = 0
-
             for chunk in response.iter_bytes():
                 _remaining_time(deadline)
-
                 total_bytes += len(chunk)
-
                 if total_bytes > MAX_HTML_BYTES:
-                    raise ValueError(
-                        "Página muito grande para análise."
-                    )
-
+                    raise ValueError("Página muito grande para análise.")
                 chunks.append(chunk)
 
             _remaining_time(deadline)
-
-            html = b"".join(chunks).decode(
-                "utf-8",
-                errors="replace",
-            )
-
+            html = b"".join(chunks).decode("utf-8", errors="replace")
             return html, current_url
 
     raise ValueError(
@@ -761,26 +734,22 @@ def discover_career_pages(
     company_name: str,
     official_site_url: str,
 ) -> list[CareerPageCandidate]:
-    """
-    Procura possíveis páginas de carreiras dentro do domínio
-    do site oficial informado.
+    """Procura páginas de carreira no site oficial e links conhecidos de ATS.
 
-    Não cadastra fontes no banco e não publica oportunidades.
+    Não cadastra fontes no banco e não publica oportunidades. Os links ATS
+    externos são apenas identificados, nunca acessados nesta etapa.
     """
 
     if not isinstance(company_name, str):
         raise ValueError("O nome da empresa precisa ser um texto.")
 
     company_name = company_name.strip()
-
     if len(company_name) < 2:
         raise ValueError("Informe um nome de empresa válido.")
-
     if len(company_name) > MAX_COMPANY_NAME_LENGTH:
         raise ValueError("Nome da empresa muito longo.")
 
     deadline = time.monotonic() + MAX_DISCOVERY_SECONDS
-
     _remaining_time(deadline)
 
     if not isinstance(official_site_url, str):
@@ -789,14 +758,11 @@ def discover_career_pages(
         )
 
     official = _validate_public_https_url(official_site_url)
-
     official_host = _canonical_hostname(official.hostname)
-
     headers = {
         "User-Agent": USER_AGENT,
         "Accept": "text/html",
     }
-
     dns_cache: dict[str, list[str]] = {}
 
     with httpx.Client(
@@ -806,7 +772,6 @@ def discover_career_pages(
         trust_env=False,
         verify=True,
     ) as client:
-
         robots = _fetch_robots_policy(
             client,
             official_site_url,
@@ -814,7 +779,6 @@ def discover_career_pages(
             deadline,
             dns_cache,
         )
-
         if not robots.can_fetch(USER_AGENT, official_site_url):
             return []
 
@@ -830,40 +794,45 @@ def discover_career_pages(
         )
 
     _remaining_time(deadline)
-
     parsed_links = _parse_html_links(html, deadline)
-
     candidates = []
     seen_urls = set()
 
     for href, link_text in parsed_links:
         _remaining_time(deadline)
-
         if not href:
             continue
 
         absolute_url = urljoin(final_url, href)
-
         try:
             parsed = _validate_public_https_url(absolute_url)
         except ValueError:
             continue
 
         host = _canonical_hostname(parsed.hostname)
+        same_company_domain = _same_company_domain(host, official_host)
+        external_ats = (
+            not same_company_domain
+            and _is_external_ats_career_link(absolute_url, link_text)
+        )
 
-        if not _same_company_domain(host, official_host):
+        if not same_company_domain and not external_ats:
             continue
 
         normalized_url = _normalize_page_url(absolute_url)
-
         if normalized_url in seen_urls:
             continue
 
-        if not _is_career_link(normalized_url, link_text):
+        if same_company_domain and not _is_career_link(normalized_url, link_text):
+            continue
+
+        if external_ats and not _is_external_ats_career_link(
+            normalized_url,
+            link_text,
+        ):
             continue
 
         seen_urls.add(normalized_url)
-
         candidates.append(
             CareerPageCandidate(
                 company_name=company_name,
@@ -873,5 +842,4 @@ def discover_career_pages(
         )
 
     _remaining_time(deadline)
-
     return candidates
