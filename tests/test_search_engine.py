@@ -255,14 +255,8 @@ def test_search_engine_normalizes_query_deduplicates_and_limits_results():
             make_result("https://outra.example/jobs", "segundo"),
         ],
     )
-
     results = search.SearchEngine([first, second]).search("  vagas   no Brasil ", limit=2)
-
-    # O segundo provedor recebe apenas a quantidade ainda necessária;
-    # como seu primeiro resultado é duplicado, a lista final fica com um item.
-    assert [item.url for item in results] == [
-        "https://empresa.example/jobs",
-    ]
+    assert [item.url for item in results] == ["https://empresa.example/jobs"]
     assert first.calls == [("vagas no Brasil", 2)]
     assert second.calls == [("vagas no Brasil", 1)]
 
@@ -270,9 +264,7 @@ def test_search_engine_normalizes_query_deduplicates_and_limits_results():
 def test_search_engine_falls_back_after_provider_error():
     failing = FakeProvider("falha", error=search.SearchProviderError("indisponível"))
     succeeding = FakeProvider("alternativo", [make_result(provider="alternativo")])
-
     results = search.SearchEngine([failing, succeeding]).search("vagas", limit=3)
-
     assert len(results) == 1
     assert succeeding.calls == [("vagas", 3)]
 
@@ -318,11 +310,12 @@ def test_search_engine_rejects_invalid_inputs_and_missing_providers():
 def test_build_company_queries_returns_four_normalized_queries():
     queries = search.build_company_queries("  Empresa   Exemplo ")
     assert queries == [
-        '"Empresa Exemplo" trabalhe conosco',
-        '"Empresa Exemplo" carreiras vagas',
-        '"Empresa Exemplo" oportunidades de emprego',
-        '"Empresa Exemplo" página oficial de carreiras',
+        '"Empresa Exemplo" trabalhe conosco site oficial carreiras',
+        '"Empresa Exemplo" carreiras vagas Greenhouse Lever Ashby Gupy',
+        '"Empresa Exemplo" oportunidades de emprego SmartRecruiters Workday Jobvite',
+        '"Empresa Exemplo" página oficial de carreiras Workable Teamtailor Recruitee iCIMS',
     ]
+    assert all(len(query) <= search.MAX_QUERY_LENGTH for query in queries)
 
 
 @pytest.mark.parametrize("name", [None, "", "x", "a" * 151])
