@@ -5,6 +5,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any
 
+from app.ats_extractors import enrich_jobs_from_ats_html
 from app.extraction_diagnostics import diagnose_extraction
 from app.job_extraction import extract_jobs_from_html
 from app.job_page_fetcher import fetch_job_page
@@ -72,6 +73,9 @@ def process_claimed_extraction(claimed: dict[str, Any], *,
         discovery, source_url, source_name = _discovery_payload(claimed)
         fetched = fetch_job_page(source_url)
         extracted_jobs = extract_jobs_from_html(fetched.html, page_url=fetched.final_url)
+        extracted_jobs = enrich_jobs_from_ats_html(
+            fetched.html, fetched.final_url, extracted_jobs
+        )
         if max_extracted_jobs is not None:
             extracted_jobs = extracted_jobs[:max_extracted_jobs]
         diagnostic = diagnose_extraction(fetched.html, extracted_jobs)
