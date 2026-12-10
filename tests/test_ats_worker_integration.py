@@ -1,4 +1,4 @@
-"""Testes de integração isolada entre descoberta, worker e extratores ATS."""
+"""Testes isolados de integração entre descoberta, worker e extratores ATS."""
 from dataclasses import dataclass
 
 import pytest
@@ -44,8 +44,11 @@ def test_worker_forwards_explicit_company_hint_without_confirming_company(
     job = FakeJob(page_url=url)
 
     monkeypatch.setattr(
-        worker, "fetch_job_page",
-        lambda _url: type("Fetched", (), {"html": "<html>vaga</html>", "final_url": url})(),
+        worker,
+        "fetch_job_page",
+        lambda _url: type(
+            "Fetched", (), {"html": "<html>vaga</html>", "final_url": url}
+        )(),
     )
 
     def extract(html, *, page_url, company_hint=None):
@@ -60,8 +63,15 @@ def test_worker_forwards_explicit_company_hint_without_confirming_company(
     monkeypatch.setattr(worker, "extract_jobs_from_html", extract)
     monkeypatch.setattr(worker, "enrich_jobs_from_ats_html", enrich)
     monkeypatch.setattr(
-        worker, "diagnose_extraction",
+        worker,
+        "diagnose_extraction",
         lambda _html, _jobs: {"status": "extracted", "reason": "fixture"},
+    )
+    # Este teste isola o repasse do hint; os testes dedicados cobrem a persistência
+    # real e o encaminhamento da extração à fila de identificação.
+    monkeypatch.setattr(worker, "ensure_company_review_table", lambda: None)
+    monkeypatch.setattr(
+        worker, "sync_company_identification_review_for_job", lambda _id: "ignored"
     )
 
     def save(item, **kwargs):
