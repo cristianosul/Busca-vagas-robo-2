@@ -56,6 +56,25 @@ def _discovery_payload(claimed: dict[str, Any]) -> tuple[dict[str, Any], str, st
     source_name = provider.strip() if isinstance(provider, str) and provider.strip() else None
     return discovery, url.strip(), source_name
 
+def _company_hint_from_discovery(discovery: dict[str, Any]) -> str | None:
+    """Lê apenas um campo explicitamente identificado como sugestão de empresa.
+
+    O hint é contexto de busca, nunca confirmação da identidade da contratante.
+    Não inferimos o nome a partir do título, domínio, provedor ou snippet.
+    """
+    result = discovery.get("result")
+    candidates = []
+    if isinstance(discovery, dict):
+        candidates.append(discovery.get("company_hint"))
+    if isinstance(result, dict):
+        candidates.extend((result.get("company_hint"), result.get("company_name_hint")))
+    for value in candidates:
+        if isinstance(value, str):
+            cleaned = " ".join(value.split()).strip()
+            if 2 <= len(cleaned) <= 200:
+                return cleaned
+    return None
+
 def process_claimed_extraction(claimed: dict[str, Any], *,
         retry_delay_seconds: int = DEFAULT_RETRY_DELAY_SECONDS,
         max_extracted_jobs: int | None = None) -> dict[str, Any]:
@@ -71,10 +90,14 @@ def process_claimed_extraction(claimed: dict[str, Any], *,
     diagnostic = None
     try:
         discovery, source_url, source_name = _discovery_payload(claimed)
+        company_hint = _company_hint_from_discovery(discovery)
         fetched = fetch_job_page(source_url)
-        extracted_jobs = extract_jobs_from_html(fetched.html, page_url=fetched.final_url)
+        extracted_jobs = extract_jobs_from_html(
+            fetched.html, page_url=fetched.final_url, company_hint=company_hint
+        )
         extracted_jobs = enrich_jobs_from_ats_html(
-            fetched.html, fetched.final_url, extracted_jobs
+            fetched.html, fetched.final_url, extracted_jobs,
+            company_hint=company_hint,
         )
         if max_extracted_jobs is not None:
             extracted_jobs = extracted_jobs[:max_extracted_jobs]
@@ -110,8 +133,7 @@ def process_claimed_extraction(claimed: dict[str, Any], *,
             raise
         if failed is None:
             logger.warning(
-                "Tarefa %s falhou após perder o lease; o worker atual não alterou a fila.",
-                queue_id,
+                "Tarefa %s falhou após perder o lease; o worker atual não alterou a fila.", queue_id,
             )
         else:
             logger.warning(
