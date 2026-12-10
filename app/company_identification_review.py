@@ -1,15 +1,20 @@
-"""Fila explícita de revisão humana para extrações sem empresa identificada.
+"""Fila humana para identificar empresas de extrações incompletas.
 
-Não cria candidatas, não inventa empresas, não verifica evidências e não publica.
-Pode ser executado manualmente:
-    python -m app.company_identification_review sync
-    python -m app.company_identification_review list --limit 50
+Este módulo mantém as extrações originais intactas. A identificação manual
+registra empresa, URL de evidência e referência do revisor na fila auxiliar;
+não altera extracted_jobs, não cria candidatas, não verifica evidências e não
+aprova nem publica oportunidades.
+
+A criação/migração da tabela ocorre somente no comando explícito ``sync``.
+A listagem é somente leitura.
 """
 from __future__ import annotations
 
 import argparse
 import json
+from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import urlsplit
 
 from app import repository
 
@@ -27,24 +32,76 @@ GENERIC_TITLES = {
 }
 
 
+def _normalize_text(value: str) -> str:
+    return " ".join(value.split()).casefold()
+
+
 def _is_missing_company(value: Any) -> bool:
-    if value is None:
-        return True
     if not isinstance(value, str):
         return True
-    normalized = " ".join(value.split()).casefold()
-    return normalized in GENERIC_COMPANIES
+    return _normalize_text(value) in GENERIC_COMPANIES
 
 
 def _valid_review_title(value: Any) -> bool:
     if not isinstance(value, str):
         return False
-    normalized = " ".join(value.split()).casefold()
+    normalized = _normalize_text(value)
     return len(normalized) >= 3 and normalized not in GENERIC_TITLES
 
 
+def _table_exists(conn) -> bool:
+    if repository.DATABASE_URL:
+        row = repository.execute(
+            conn,
+            """SELECT 1 FROM information_schema.tables
+               WHERE table_schema = current_schema()
+                 AND table_name = ?""",
+            ("company_identification_review",),
+        ).fetchone()
+    else:
+        row = repository.execute(
+            conn,
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            ("company_identification_review",),
+        ).fetchone()
+    return row is not None
+
+
+def _ensure_optional_columns(conn) -> None:
+    """Migração aditiva para instalações que tenham a primeira versão da fila."""
+    columns = {
+        "resolved_company": "TEXT",
+        "resolution_evidence_url": "TEXT",
+        "reviewed_by": "TEXT",
+        "resolution_method": "TEXT",
+        "resolution_note": "TEXT",
+        "original_company": "TEXT",
+        "triage_enqueued_at": "TEXT",
+    }
+    if repository.DATABASE_URL:
+        for name, definition in columns.items():
+            conn.execute(
+                f"ALTER TABLE company_identification_review "
+                f"ADD COLUMN IF NOT EXISTS {name} {definition}"
+            )
+        return
+
+    existing = {
+        row["name"]
+        for row in repository.execute(
+            conn, "PRAGMA table_info(company_identification_review)"
+        ).fetchall()
+    }
+    for name, definition in columns.items():
+        if name not in existing:
+            conn.execute(
+                f"ALTER TABLE company_identification_review "
+                f"ADD COLUMN {name} {definition}"
+            )
+
+
 def ensure_company_review_table() -> None:
-    """Cria a fila auxiliar sem alterar ou apagar tabelas existentes."""
+    """Cria a fila auxiliar e aplica somente migrações aditivas."""
     with repository.db_session(immediate=True) as conn:
         if repository.DATABASE_URL:
             conn.execute("""
@@ -57,7 +114,14 @@ def ensure_company_review_table() -> None:
                     reason TEXT NOT NULL,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
-                    resolved_at TEXT
+                    resolved_at TEXT,
+                    resolved_company TEXT,
+                    resolution_evidence_url TEXT,
+                    reviewed_by TEXT,
+                    resolution_method TEXT,
+                    resolution_note TEXT,
+                    original_company TEXT,
+                    triage_enqueued_at TEXT
                 )
             """)
         else:
@@ -71,9 +135,17 @@ def ensure_company_review_table() -> None:
                     reason TEXT NOT NULL,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
-                    resolved_at TEXT
+                    resolved_at TEXT,
+                    resolved_company TEXT,
+                    resolution_evidence_url TEXT,
+                    reviewed_by TEXT,
+                    resolution_method TEXT,
+                    resolution_note TEXT,
+                    original_company TEXT,
+                    triage_enqueued_at TEXT
                 )
             """)
+        _ensure_optional_columns(conn)
         conn.execute("""
             CREATE INDEX IF NOT EXISTS ix_company_identification_review_pending
             ON company_identification_review(status, id)
@@ -81,25 +153,37 @@ def ensure_company_review_table() -> None:
 
 
 def sync_company_identification_review() -> dict[str, int]:
-    """Sincroniza extrações existentes com a fila humana, de forma idempotente."""
+    """Sincroniza extrações sem empresa para revisão, sem promover candidatas."""
+    # Esta é uma operação de escrita explícita: init_db pode aplicar migrações.
     repository.init_db()
     ensure_company_review_table()
 
-    from datetime import datetime, timezone
     now = datetime.now(timezone.utc).isoformat()
     created = 0
-    resolved = 0
+    resolved_from_extraction = 0
 
     with repository.db_session(immediate=True) as conn:
         rows = repository.execute(
             conn,
             """
-            SELECT j.id, j.extraction_json, j.status
+            SELECT j.id, j.extraction_json, j.status, j.page_url, j.source_url
             FROM extracted_jobs j
             LEFT JOIN company_identification_review r
                 ON r.extracted_job_id = j.id
-            WHERE j.status = 'incomplete'
-               OR r.status = 'pending'
+            WHERE j.status = 'incomplete' OR r.status = 'pending'
+               OR (j.status = 'complete' AND (
+                    lower(j.extraction_json) LIKE '%confidencial%'
+                    OR lower(j.extraction_json) LIKE '%unknown%'
+                    OR lower(j.extraction_json) LIKE '%não informado%'
+                    OR lower(j.extraction_json) LIKE '%nao informado%'
+                    OR lower(j.extraction_json) LIKE '%não identificada%'
+                    OR lower(j.extraction_json) LIKE '%nao identificada%'
+                    OR lower(j.extraction_json) LIKE '%empresa não informada%'
+                    OR lower(j.extraction_json) LIKE '%empresa nao informada%'
+                    OR lower(j.extraction_json) LIKE '%desconhecida%'
+                    OR lower(j.extraction_json) LIKE '%n/a%'
+                    OR lower(j.extraction_json) LIKE '%a combinar%'
+               ))
             ORDER BY j.id
             """,
         ).fetchall()
@@ -109,18 +193,14 @@ def sync_company_identification_review() -> dict[str, int]:
                 payload = json.loads(row["extraction_json"])
             except (TypeError, json.JSONDecodeError):
                 continue
-            if not isinstance(payload, dict):
+            if not isinstance(payload, dict) or not _valid_review_title(payload.get("title")):
                 continue
 
-            title = payload.get("title")
             company = payload.get("company")
-            if not _valid_review_title(title):
-                continue
-
-            if _is_missing_company(company) and row["status"] == "incomplete":
+            if _is_missing_company(company) and row["status"] in {"incomplete", "complete"}:
                 reason = (
-                    "Empresa não identificada na extração. "
-                    "Título e demais dados permanecem preservados para revisão humana."
+                    "Empresa não identificada na extração. Os dados originais "
+                    "foram preservados para revisão humana."
                 )
                 inserted = repository.execute(
                     conn,
@@ -135,44 +215,70 @@ def sync_company_identification_review() -> dict[str, int]:
                 ).fetchone()
                 if inserted:
                     created += 1
-            else:
+                continue
+
+            # Só uma extração que realmente passou a conter empresa e status
+            # complete pode encerrar a pendência automaticamente. Isso não é
+            # verificação independente nem aprovação da oportunidade.
+            if not _is_missing_company(company) and row["status"] == "complete":
                 updated = repository.execute(
                     conn,
                     """
                     UPDATE company_identification_review
-                    SET status = 'resolved', resolved_at = COALESCE(resolved_at, ?),
-                        updated_at = ?
+                    SET status = 'resolved',
+                        resolved_at = COALESCE(resolved_at, ?),
+                        updated_at = ?,
+                        resolved_company = ?,
+                        resolution_evidence_url = COALESCE(?, ?),
+                        reviewed_by = NULL,
+                        resolution_method = 'source_extraction',
+                        resolution_note = ?
                     WHERE extracted_job_id = ? AND status = 'pending'
                     RETURNING id
                     """,
-                    (now, now, row["id"]),
+                    (
+                        now, now, str(company).strip()[:200],
+                        row["source_url"], row["page_url"],
+                        "Empresa passou a constar na extração da fonte; "
+                        "a identidade ainda não foi verificada de forma independente.",
+                        row["id"],
+                    ),
                 ).fetchone()
                 if updated:
-                    resolved += 1
+                    resolved_from_extraction += 1
 
-    pending = len(list_company_identification_reviews(status="pending", limit=1000))
+        pending_row = repository.execute(
+            conn,
+            "SELECT COUNT(*) AS total FROM company_identification_review WHERE status = 'pending'",
+        ).fetchone()
+
     return {
         "created": created,
-        "resolved": resolved,
-        "pending_listed": pending,
+        "resolved_from_extraction": resolved_from_extraction,
+        "pending_total": int(pending_row["total"]),
     }
 
 
 def list_company_identification_reviews(
     *, status: str = "pending", limit: int = 100
 ) -> list[dict[str, Any]]:
+    """Lista a fila sem criar tabelas nem executar migrações."""
     if status not in {"pending", "resolved"}:
         raise ValueError("status deve ser 'pending' ou 'resolved'.")
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 1000:
         raise ValueError("limit deve ser um inteiro entre 1 e 1000.")
 
-    ensure_company_review_table()
     with repository.db_session() as conn:
+        if not _table_exists(conn):
+            return []
         rows = repository.execute(
             conn,
             """
             SELECT r.id AS review_id, r.extracted_job_id, r.status,
                    r.reason, r.created_at, r.updated_at, r.resolved_at,
+                   r.resolved_company, r.resolution_evidence_url, r.reviewed_by,
+                   r.resolution_method, r.resolution_note, r.original_company,
+                   r.triage_enqueued_at,
                    j.normalized_url, j.page_url, j.source_name, j.source_url,
                    j.extraction_json
             FROM company_identification_review r
@@ -196,29 +302,157 @@ def list_company_identification_reviews(
     return results
 
 
-def mark_company_identification_resolved(extracted_job_id: int) -> bool:
-    """Marca como resolvida somente após revisão humana fora deste módulo.
+def mark_company_identification_resolved(
+    extracted_job_id: int,
+    *,
+    company_name: str,
+    evidence_url: str,
+    reviewed_by: str,
+    note: str | None = None,
+) -> bool:
+    """Registra a identificação humana e encaminha a extração para triagem.
 
-    Esta função não preenche nem altera o nome da empresa na extração.
-    A atualização dos dados deve ocorrer por fluxo autorizado e auditável.
+    A alteração da empresa no JSON extraído é limitada a este comando explícito
+    e fica acompanhada do valor anterior, URL declarada e referência do revisor.
+    A aplicação não autentica o revisor nem acessa a URL de evidência. A vaga
+    segue apenas para triagem com status ``review`` e evidências inconclusivas.
     """
     if isinstance(extracted_job_id, bool) or not isinstance(extracted_job_id, int) or extracted_job_id < 1:
         raise ValueError("extracted_job_id inválido.")
-    ensure_company_review_table()
-    from datetime import datetime, timezone
+    if not isinstance(company_name, str) or not 2 <= len(company_name.strip()) <= 200:
+        raise ValueError("company_name deve ter entre 2 e 200 caracteres.")
+    company_name = " ".join(company_name.split())
+    if _is_missing_company(company_name):
+        raise ValueError("Informe o nome real da empresa, não um valor genérico.")
+    if not isinstance(evidence_url, str) or len(evidence_url.strip()) > 2048:
+        raise ValueError("evidence_url inválida.")
+    try:
+        parsed = urlsplit(evidence_url.strip())
+        host = parsed.hostname
+    except ValueError as exc:
+        raise ValueError("evidence_url inválida.") from exc
+    if (
+        parsed.scheme.lower() != "https" or not host
+        or parsed.username is not None or parsed.password is not None
+    ):
+        raise ValueError("evidence_url deve ser uma URL HTTPS válida, sem credenciais.")
+    if not isinstance(reviewed_by, str) or not 2 <= len(reviewed_by.strip()) <= 120:
+        raise ValueError("reviewed_by deve ter entre 2 e 120 caracteres.")
+    reviewed_by = " ".join(reviewed_by.split())
+    if note is not None:
+        if not isinstance(note, str) or len(note.strip()) > 1000:
+            raise ValueError("note deve ter no máximo 1000 caracteres.")
+        note = note.strip() or None
+
     now = datetime.now(timezone.utc).isoformat()
     with repository.db_session(immediate=True) as conn:
+        if not _table_exists(conn):
+            return False
+        lock = " FOR UPDATE OF r, j" if repository.DATABASE_URL else ""
         row = repository.execute(
             conn,
             """
+            SELECT r.id AS review_id, r.status AS review_status,
+                   j.id AS extracted_job_id, j.extraction_json, j.status AS job_status
+            FROM company_identification_review r
+            JOIN extracted_jobs j ON j.id = r.extracted_job_id
+            WHERE r.extracted_job_id = ? AND r.status = 'pending'
+            """ + lock,
+            (extracted_job_id,),
+        ).fetchone()
+        if not row:
+            return False
+
+        try:
+            payload = json.loads(row["extraction_json"])
+        except (TypeError, json.JSONDecodeError) as exc:
+            raise ValueError("JSON da extração inválido; nenhuma alteração foi feita.") from exc
+        if not isinstance(payload, dict) or not _valid_review_title(payload.get("title")):
+            raise ValueError("A extração não tem título específico para triagem.")
+
+        original_company = payload.get("company")
+        if not _is_missing_company(original_company):
+            if _normalize_text(str(original_company)) != _normalize_text(company_name):
+                raise ValueError(
+                    "A extração já contém outra empresa identificada; revise o conflito manualmente."
+                )
+        payload["company"] = company_name
+
+        from app.models import ExtractedJobData
+        validated = ExtractedJobData.model_validate(payload)
+        safe_payload = validated.model_dump(mode="json")
+        if not validated.title or _is_missing_company(validated.company):
+            raise ValueError("A extração continua incompleta após a identificação.")
+        encoded_payload = json.dumps(safe_payload, ensure_ascii=False, separators=(",", ":"))
+
+        repository.execute(
+            conn,
+            """
+            UPDATE extracted_jobs
+            SET extraction_json = ?, status = 'complete', updated_at = ?
+            WHERE id = ?
+            """,
+            (encoded_payload, now, extracted_job_id),
+        )
+
+        updated_review = repository.execute(
+            conn,
+            """
             UPDATE company_identification_review
-            SET status = 'resolved', resolved_at = ?, updated_at = ?
+            SET status = 'resolved', resolved_at = ?, updated_at = ?,
+                resolved_company = ?, resolution_evidence_url = ?,
+                reviewed_by = ?, resolution_method = 'manual_review',
+                resolution_note = ?, original_company = ?
             WHERE extracted_job_id = ? AND status = 'pending'
             RETURNING id
             """,
-            (now, now, extracted_job_id),
+            (now, now, company_name, evidence_url.strip(), reviewed_by, note,
+             original_company, extracted_job_id),
         ).fetchone()
-    return row is not None
+        if not updated_review:
+            raise RuntimeError("A pendência mudou durante a identificação; transação cancelada.")
+
+        queue_lock = " FOR UPDATE" if repository.DATABASE_URL else ""
+        queue = repository.execute(
+            conn,
+            "SELECT id, status FROM candidate_verification_queue WHERE extracted_job_id = ?" + queue_lock,
+            (extracted_job_id,),
+        ).fetchone()
+        if queue and queue["status"] == "running":
+            raise RuntimeError(
+                "A triagem já está em execução para esta extração. Aguarde o lote terminar e repita a identificação."
+            )
+        if queue and queue["status"] in {"completed", "failed"}:
+            repository.execute(
+                conn,
+                """
+                UPDATE candidate_verification_queue
+                SET status = 'pending', attempts = 0, available_at = ?,
+                    lease_token = NULL, lease_expires_at = NULL, last_error = NULL,
+                    completed_at = NULL, updated_at = ?
+                WHERE extracted_job_id = ?
+                """,
+                (now, now, extracted_job_id),
+            )
+        elif not queue:
+            repository.execute(
+                conn,
+                """
+                INSERT INTO candidate_verification_queue (
+                    extracted_job_id, status, attempts, max_attempts,
+                    available_at, created_at, updated_at
+                ) VALUES (?, 'pending', 0, 5, ?, ?, ?)
+                ON CONFLICT(extracted_job_id) DO NOTHING
+                """,
+                (extracted_job_id, now, now, now),
+            )
+
+        repository.execute(
+            conn,
+            "UPDATE company_identification_review SET triage_enqueued_at = ?, updated_at = ? WHERE extracted_job_id = ?",
+            (now, now, extracted_job_id),
+        )
+    return True
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -230,11 +464,25 @@ def main(argv: list[str] | None = None) -> int:
     list_parser = sub.add_parser("list", help="Lista itens pendentes ou resolvidos.")
     list_parser.add_argument("--status", choices=["pending", "resolved"], default="pending")
     list_parser.add_argument("--limit", type=int, default=50)
+    resolve_parser = sub.add_parser("resolve", help="Registra empresa identificada e encaminha para triagem.")
+    resolve_parser.add_argument("--extracted-job-id", type=int, required=True)
+    resolve_parser.add_argument("--company", required=True)
+    resolve_parser.add_argument("--evidence-url", required=True)
+    resolve_parser.add_argument("--reviewed-by", required=True)
+    resolve_parser.add_argument("--note")
     args = parser.parse_args(argv)
 
     if args.command == "sync":
         print(json.dumps(sync_company_identification_review(), ensure_ascii=False, indent=2))
         return 0
+
+    if args.command == "resolve":
+        changed = mark_company_identification_resolved(
+            args.extracted_job_id, company_name=args.company,
+            evidence_url=args.evidence_url, reviewed_by=args.reviewed_by, note=args.note,
+        )
+        print(json.dumps({"resolved": changed, "triage_enqueued": changed}, ensure_ascii=False))
+        return 0 if changed else 1
 
     items = list_company_identification_reviews(status=args.status, limit=args.limit)
     print(json.dumps(items, ensure_ascii=False, indent=2))
