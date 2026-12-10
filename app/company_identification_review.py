@@ -1,12 +1,8 @@
 """Fila humana para identificar empresas de extrações incompletas.
 
-Este módulo mantém as extrações originais intactas. A identificação manual
-registra empresa, URL de evidência e referência do revisor na fila auxiliar;
-não altera extracted_jobs, não cria candidatas, não verifica evidências e não
-aprova nem publica oportunidades.
-
-A criação/migração da tabela ocorre somente no comando explícito ``sync``.
-A listagem é somente leitura.
+A listagem é somente leitura. O comando sync cria/migra a tabela e sincroniza
+pendências. A identificação manual é explícita e encaminha a extração à triagem;
+não aprova nem publica oportunidades.
 """
 from __future__ import annotations
 
@@ -68,7 +64,6 @@ def _table_exists(conn) -> bool:
 
 
 def _ensure_optional_columns(conn) -> None:
-    """Migração aditiva para instalações que tenham a primeira versão da fila."""
     columns = {
         "resolved_company": "TEXT",
         "resolution_evidence_url": "TEXT",
@@ -154,7 +149,6 @@ def ensure_company_review_table() -> None:
 
 def sync_company_identification_review() -> dict[str, int]:
     """Sincroniza extrações sem empresa para revisão, sem promover candidatas."""
-    # Esta é uma operação de escrita explícita: init_db pode aplicar migrações.
     repository.init_db()
     ensure_company_review_table()
 
@@ -172,17 +166,17 @@ def sync_company_identification_review() -> dict[str, int]:
                 ON r.extracted_job_id = j.id
             WHERE j.status = 'incomplete' OR r.status = 'pending'
                OR (j.status = 'complete' AND (
-                    lower(j.extraction_json) LIKE '%confidencial%'
-                    OR lower(j.extraction_json) LIKE '%unknown%'
-                    OR lower(j.extraction_json) LIKE '%não informado%'
-                    OR lower(j.extraction_json) LIKE '%nao informado%'
-                    OR lower(j.extraction_json) LIKE '%não identificada%'
-                    OR lower(j.extraction_json) LIKE '%nao identificada%'
-                    OR lower(j.extraction_json) LIKE '%empresa não informada%'
-                    OR lower(j.extraction_json) LIKE '%empresa nao informada%'
-                    OR lower(j.extraction_json) LIKE '%desconhecida%'
-                    OR lower(j.extraction_json) LIKE '%n/a%'
-                    OR lower(j.extraction_json) LIKE '%a combinar%'
+                    lower(j.extraction_json) LIKE '%%confidencial%%'
+                    OR lower(j.extraction_json) LIKE '%%unknown%%'
+                    OR lower(j.extraction_json) LIKE '%%não informado%%'
+                    OR lower(j.extraction_json) LIKE '%%nao informado%%'
+                    OR lower(j.extraction_json) LIKE '%%não identificada%%'
+                    OR lower(j.extraction_json) LIKE '%%nao identificada%%'
+                    OR lower(j.extraction_json) LIKE '%%empresa não informada%%'
+                    OR lower(j.extraction_json) LIKE '%%empresa nao informada%%'
+                    OR lower(j.extraction_json) LIKE '%%desconhecida%%'
+                    OR lower(j.extraction_json) LIKE '%%n/a%%'
+                    OR lower(j.extraction_json) LIKE '%%a combinar%%'
                ))
             ORDER BY j.id
             """,
@@ -217,9 +211,6 @@ def sync_company_identification_review() -> dict[str, int]:
                     created += 1
                 continue
 
-            # Só uma extração que realmente passou a conter empresa e status
-            # complete pode encerrar a pendência automaticamente. Isso não é
-            # verificação independente nem aprovação da oportunidade.
             if not _is_missing_company(company) and row["status"] == "complete":
                 updated = repository.execute(
                     conn,
@@ -310,13 +301,7 @@ def mark_company_identification_resolved(
     reviewed_by: str,
     note: str | None = None,
 ) -> bool:
-    """Registra a identificação humana e encaminha a extração para triagem.
-
-    A alteração da empresa no JSON extraído é limitada a este comando explícito
-    e fica acompanhada do valor anterior, URL declarada e referência do revisor.
-    A aplicação não autentica o revisor nem acessa a URL de evidência. A vaga
-    segue apenas para triagem com status ``review`` e evidências inconclusivas.
-    """
+    """Registra identificação humana e encaminha extração para triagem."""
     if isinstance(extracted_job_id, bool) or not isinstance(extracted_job_id, int) or extracted_job_id < 1:
         raise ValueError("extracted_job_id inválido.")
     if not isinstance(company_name, str) or not 2 <= len(company_name.strip()) <= 200:
@@ -475,7 +460,6 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "sync":
         print(json.dumps(sync_company_identification_review(), ensure_ascii=False, indent=2))
         return 0
-
     if args.command == "resolve":
         changed = mark_company_identification_resolved(
             args.extracted_job_id, company_name=args.company,
@@ -483,7 +467,6 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps({"resolved": changed, "triage_enqueued": changed}, ensure_ascii=False))
         return 0 if changed else 1
-
     items = list_company_identification_reviews(status=args.status, limit=args.limit)
     print(json.dumps(items, ensure_ascii=False, indent=2))
     return 0
