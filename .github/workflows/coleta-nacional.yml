@@ -13,7 +13,7 @@ on:
           - run_next
         default: pilot
       max_municipalities:
-        description: Máximo de municípios nesta execução (1 a 20)
+        description: Máximo de tentativas municipais nesta execução (1 a 20)
         required: true
         type: choice
         options:
@@ -22,6 +22,20 @@ on:
           - "15"
           - "20"
         default: "5"
+      max_queries:
+        description: Teto rígido de chamadas Tavily (2 a 40, número par)
+        required: true
+        type: choice
+        options:
+          - "2"
+          - "4"
+          - "6"
+          - "8"
+          - "10"
+          - "20"
+          - "30"
+          - "40"
+        default: "10"
 
 permissions:
   contents: read
@@ -36,7 +50,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      DATABASE_URL: ${{ secrets.DATABASE_URL }}
       TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
       PUBLISHING_ENABLED: "false"
       PYTHONUNBUFFERED: "1"
@@ -55,26 +68,39 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Validar configuração sem exibir segredos
+      - name: Validar configuração de publicação e Tavily
         run: |
-          test -n "$DATABASE_URL" || (echo "DATABASE_URL não configurada" && exit 1)
           test "$PUBLISHING_ENABLED" = "false"
           if [ "${{ inputs.operation }}" != "register_all" ]; then
             test -n "$TAVILY_API_KEY" || (echo "TAVILY_API_KEY não configurada" && exit 1)
           fi
 
-      - name: Piloto de cinco regiões
+      - name: Validar banco somente para operações persistidas
+        if: ${{ inputs.operation == 'register_all' || inputs.operation == 'run_next' }}
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          test -n "$DATABASE_URL" || (echo "DATABASE_URL não configurada" && exit 1)
+
+      - name: Piloto de cinco regiões — teto de 15 chamadas
         if: ${{ inputs.operation == 'pilot' }}
+        env:
+          TAVILY_MAX_CALLS_PER_RUN: "15"
         run: python -m app.municipality_pilot
 
-      - name: Registrar os 5.571 municípios
+      - name: Registrar os 5.571 municípios — operação explícita
         if: ${{ inputs.operation == 'register_all' }}
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
         run: python -m app.national_collection --register-all
 
-      - name: Pesquisar próximo lote pendente
+      - name: Pesquisar próximo lote — limite explícito de consultas
         if: ${{ inputs.operation == 'run_next' }}
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
         run: |
           python -m app.national_collection \
             --run-next \
             --max-municipalities "${{ inputs.max_municipalities }}" \
+            --max-queries "${{ inputs.max_queries }}" \
             --limit-per-query 3
