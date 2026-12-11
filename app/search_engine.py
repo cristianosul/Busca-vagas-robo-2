@@ -22,6 +22,7 @@ MAX_URL_LENGTH = 2048
 TAVILY_ENDPOINT = "https://api.tavily.com/search"
 TAVILY_TIMEOUT = 15.0
 TAVILY_MAX_RESULTS = 20
+TAVILY_MAX_CALLS_ENV = "TAVILY_MAX_CALLS_PER_RUN"
 
 TRACKING_PARAMETERS = {
     "gclid",
@@ -187,14 +188,43 @@ class SearchProvider(Protocol):
 
 
 class TavilySearchProvider:
-    """Provedor de pesquisa web usando a API oficial do Tavily."""
+    """Provedor Tavily com teto opcional e contagem de chamadas por instância.
+
+    O teto pode ser informado por argumento ou pela variável
+    TAVILY_MAX_CALLS_PER_RUN. A chamada é contabilizada imediatamente antes
+    da requisição HTTP, inclusive quando a API ou a rede retorna erro.
+    """
 
     name = "tavily"
 
-    def __init__(self, api_key: str | None = None):
+    def __init__(
+        self,
+        api_key: str | None = None,
+        max_calls: int | None = None,
+    ):
         self.api_key = (
             api_key if api_key is not None else os.getenv("TAVILY_API_KEY", "")
         ).strip()
+
+        if max_calls is None:
+            raw_max_calls = os.getenv(TAVILY_MAX_CALLS_ENV, "").strip()
+            if raw_max_calls:
+                try:
+                    max_calls = int(raw_max_calls)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"{TAVILY_MAX_CALLS_ENV} deve ser um inteiro positivo."
+                    ) from exc
+
+        if max_calls is not None and (
+            isinstance(max_calls, bool)
+            or not isinstance(max_calls, int)
+            or max_calls < 1
+        ):
+            raise ValueError("max_calls deve ser um inteiro positivo ou None.")
+
+        self.max_calls = max_calls
+        self.calls_made = 0
 
     def search(self, query: str, *, limit: int) -> Sequence[SearchResult]:
         if not isinstance(query, str):
@@ -218,6 +248,12 @@ class TavilySearchProvider:
                 "A chave TAVILY_API_KEY não foi configurada."
             )
 
+        if self.max_calls is not None and self.calls_made >= self.max_calls:
+            raise SearchProviderError(
+                "Teto de chamadas Tavily desta execução atingido; "
+                "nenhuma nova requisição foi enviada."
+            )
+
         headers = {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
@@ -231,6 +267,9 @@ class TavilySearchProvider:
             "include_raw_content": False,
         }
 
+        # Conta tentativas HTTP, não somente respostas bem-sucedidas. Em um
+        # timeout, não é possível saber se o provedor recebeu a requisição.
+        self.calls_made += 1
         try:
             with httpx.Client(
                 timeout=TAVILY_TIMEOUT,
@@ -380,7 +419,8 @@ class SearchEngine:
 
         if successful_providers == 0 and provider_errors:
             raise SearchProviderError(
-                "Todos os provedores de pesquisa falharam."
+                "Todos os provedores de pesquisa falharam: "
+                f"{provider_errors[-1]}"
             ) from provider_errors[-1]
         return results
 
@@ -399,7 +439,7 @@ def build_company_queries(company_name: str) -> list[str]:
     if len(company_name) < 2:
         raise ValueError("Informe um nome de empresa válido.")
     if len(company_name) > 150:
-        raise ValueError("Nome da empresa muito longo.")
+        raise ValueError("Nome de empresa muito longo.")
 
     return [
         f'"{company_name}" trabalhe conosco site oficial carreiras',
