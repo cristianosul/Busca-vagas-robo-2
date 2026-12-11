@@ -36,10 +36,15 @@ def _batch_count(total):
     return (total + MAX_MUNICIPALITIES_PER_BATCH - 1) // MAX_MUNICIPALITIES_PER_BATCH
 
 
+def municipality_batch_count() -> int:
+    """Retorna a quantidade de lotes do catálogo geograficamente equilibrado."""
+    return _batch_count(len(_balanced_catalog()))
+
+
 def register_all_municipalities() -> dict:
     """Registra explicitamente o catálogo inteiro em lotes equilibrados."""
     municipalities = _balanced_catalog()
-    total_batches = _batch_count(len(municipalities))
+    total_batches = municipality_batch_count()
     registered = 0
     for batch_index in range(total_batches):
         start = batch_index * MAX_MUNICIPALITIES_PER_BATCH
@@ -74,7 +79,7 @@ def run_next_batch(*, max_municipalities=DEFAULT_RUN_MUNICIPALITIES,
         raise ValueError("limit_per_query deve ficar entre 1 e 10.")
 
     municipalities = _balanced_catalog()
-    total_batches = _batch_count(len(municipalities))
+    total_batches = municipality_batch_count()
     registration = {
         "municipalities_in_catalog": len(municipalities),
         "batches_in_catalog": total_batches,
