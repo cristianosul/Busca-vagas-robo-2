@@ -12,11 +12,12 @@ concurrency:
 
 jobs:
   pilot:
-    name: Pesquisar 5 municípios (máximo 15 consultas)
+    name: Pesquisar 5 municípios (máximo 15 chamadas Tavily)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
       TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
+      TAVILY_MAX_CALLS_PER_RUN: "15"
       PUBLISHING_ENABLED: "false"
       PYTHONUNBUFFERED: "1"
 
@@ -38,7 +39,7 @@ jobs:
         run: |
           test -n "$TAVILY_API_KEY" || (echo "TAVILY_API_KEY não configurada" && exit 1)
           test "$PUBLISHING_ENABLED" = "false"
+          test "$TAVILY_MAX_CALLS_PER_RUN" = "15"
 
       - name: Executar piloto municipal somente leitura
         run: python -m app.municipality_pilot
-        
