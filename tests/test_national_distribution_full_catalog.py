@@ -39,35 +39,48 @@ def test_official_catalog_is_fully_distributed_across_93_batches():
     assert len(batch_by_code) == 5571
     assert set(batch_by_code.values()) == set(range(93))
 
-    for batch_index in range(92):
+    batches = []
+    total_by_region = Counter()
+    for batch_index in range(93):
         batch = [
-            item
-            for item in municipalities
+            item for item in ordered
             if batch_by_code[item.code] == batch_index
         ]
-        assert len(batch) == 60
-        region_counts = Counter(
-            REGION_BY_STATE[item.state] for item in batch
-        )
-        assert region_counts == {
-            region: 12 for region, _states in REGIONS
-        }
+        expected_size = 60 if batch_index < 92 else 51
+        assert len(batch) == expected_size
+        counts = Counter(REGION_BY_STATE[item.state] for item in batch)
+        batches.append(counts)
+        total_by_region.update(counts)
 
-    final_batch = [
-        item
-        for item in municipalities
-        if batch_by_code[item.code] == 92
-    ]
-    assert len(final_batch) == 51
-    final_region_counts = Counter(
-        REGION_BY_STATE[item.state] for item in final_batch
-    )
-    assert final_region_counts == {
-        "region:norte": 11,
-        "region:nordeste": 10,
+    # O algoritmo intercala as cinco regiões enquanto há municípios
+    # disponíveis em todas elas. A Região Norte se esgota primeiro.
+    balanced = {region: 12 for region, _states in REGIONS}
+    for batch_index in range(37):
+        assert batches[batch_index] == balanced
+
+    # Lotes de transição observados no catálogo oficial: o Norte termina
+    # no lote 37 e o Centro-Oeste termina no lote 38.
+    assert batches[37] == {
+        "region:norte": 6,
+        "region:nordeste": 14,
+        "region:centro-oeste": 14,
+        "region:sudeste": 13,
+        "region:sul": 13,
+    }
+    assert batches[38] == {
+        "region:nordeste": 16,
         "region:centro-oeste": 10,
-        "region:sudeste": 10,
-        "region:sul": 10,
+        "region:sudeste": 17,
+        "region:sul": 17,
+    }
+
+    # Confere que nenhum município regional foi perdido ou contado duas vezes.
+    assert total_by_region == {
+        "region:norte": 450,
+        "region:nordeste": 1794,
+        "region:centro-oeste": 468,
+        "region:sudeste": 1668,
+        "region:sul": 1191,
     }
 
 
