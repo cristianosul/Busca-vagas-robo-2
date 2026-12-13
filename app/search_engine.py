@@ -303,7 +303,7 @@ class TavilySearchProvider:
             )
         if response.status_code in (429, 432):
             raise SearchQuotaExhausted(
-                f"Limite ou cota do Tavily atingida "
+                f"Limite de utilização do Tavily atingido "
                 f"(HTTP {response.status_code}). "
                 "A execução foi interrompida para evitar novas tentativas."
             )
