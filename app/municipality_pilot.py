@@ -686,6 +686,14 @@ def main() -> int:
                     print(f"  AVISO na consulta: {error.message}")
             else:
                 print("  Erros de consulta: 0")
+                except SearchQuotaExhausted as exc:
+            total_errors += 1
+            print(
+                "  PILOTO INTERROMPIDO: limite ou cota do provedor "
+                f"atingido. {exc}",
+                file=sys.stderr,
+            )
+            break
         except Exception as exc:
             total_errors += 1
             print(f"  ERRO no município: {type(exc).__name__}: {exc}")
