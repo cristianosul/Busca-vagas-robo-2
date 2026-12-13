@@ -322,3 +322,45 @@ def test_build_company_queries_returns_four_normalized_queries():
 def test_build_company_queries_rejects_invalid_company_name(name):
     with pytest.raises(ValueError):
         search.build_company_queries(name)
+
+
+@pytest.mark.parametrize("status", [429, 432])
+def test_tavily_quota_errors_are_terminal(monkeypatch, status):
+    class FakeClient:
+        def __init__(self, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def post(self, *args, **kwargs):
+            return SimpleNamespace(status_code=status)
+
+    monkeypatch.setattr(search.httpx, "Client", FakeClient)
+
+    provider = search.TavilySearchProvider(api_key="teste")
+
+    with pytest.raises(search.SearchQuotaExhausted):
+        provider.search("vagas", limit=1)
+
+
+def test_search_engine_does_not_fallback_after_quota_exhaustion():
+    exhausted = FakeProvider(
+        "tavily",
+        error=search.SearchQuotaExhausted("cota esgotada"),
+    )
+    alternative = FakeProvider(
+        "alternativo",
+        [make_result(provider="alternativo")],
+    )
+
+    engine = search.SearchEngine([exhausted, alternative])
+
+    with pytest.raises(search.SearchQuotaExhausted):
+        engine.search("vagas")
+
+    assert exhausted.calls == [("vagas", 10)]
+    assert alternative.calls == []
