@@ -287,9 +287,11 @@ def _search_query(
     errors = []
     try:
         results = search_engine.search(query, limit=limit)
+    except SearchQuotaExhausted:
+      raise
     except SearchProviderError as exc:
-        errors.append(FacebookPostSearchError(query=query, message=str(exc)))
-        return matches, errors
+      errors.append(FacebookPostSearchError(query=query, message=str(exc)))
+      return matches, errors
 
     seen_urls = set()
     for result in results:
