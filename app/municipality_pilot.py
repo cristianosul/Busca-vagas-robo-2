@@ -1,40 +1,39 @@
-"""Piloto controlado de descoberta municipal do Busca Vagas — Robô 2.
+"""Piloto municipal controlado do Busca Vagas — Robô 2.
 
-Executa cinco municípios, um por grande região do Brasil, com até
-3 consultas por município e até 3 resultados por consulta. Executa no máximo
-uma consulta complementar por município para localizar permalinks individuais
-em grupos públicos do Facebook.
+A execução é deliberadamente somente leitura. Faz até três consultas por
+município, com teto global de 15 chamadas Tavily:
+1) vagas e páginas de carreira com cidade/UF explícitas;
+2) grupos públicos do Facebook, usados apenas como sinal auxiliar;
+3) quando houver prévia recente/local, tenta localizar o permalink individual;
+   caso contrário, pesquisa SINE e fontes públicas locais.
 
-MODO SOMENTE LEITURA:
-- consulta o Tavily;
-- avalia vaga, município, UF e data;
-- imprime resultados para revisão humana;
-- NÃO conecta ao banco;
-- NÃO grava descobertas;
-- NÃO enfileira extração;
-- NÃO cria candidatos;
-- NÃO publica vagas.
+Não conecta ao banco, não persiste descobertas, não enfileira extração,
+não cria candidatos e não publica vagas.
 """
 
 import json
 import os
 import re
 import sys
+from dataclasses import dataclass
 
 from app.discovery_quality import (
     assess_discovery,
-    plain,
     result_matches_municipality,
 )
 from app.facebook_group_previews import (
     assess_facebook_group_post_preview,
     extract_facebook_group_post_previews,
 )
-from app.national_discovery import (
-    NationalDiscoveryCoordinator,
-    load_brazilian_municipalities,
+from app.national_discovery import load_brazilian_municipalities
+from app.search_engine import (
+    MAX_QUERY_LENGTH,
+    SearchEngine,
+    SearchProviderError,
+    SearchResult,
+    TavilySearchProvider,
+    normalize_search_url,
 )
-from app.search_engine import SearchEngine, TavilySearchProvider
 from app.social_discovery import (
     facebook_group_identifier,
     search_facebook_group_posts,
@@ -50,9 +49,40 @@ PILOT_MUNICIPALITY_CODES = (
 )
 
 RESULTS_PER_QUERY = 3
-MAX_COMPLEMENTARY_GROUP_QUERIES = 1
+MAX_QUERIES_PER_MUNICIPALITY = 3
+PILOT_MAX_CALLS = 15
 SOCIAL_STALE_AFTER_DAYS = 14
 DEFAULT_STALE_AFTER_DAYS = 45
+
+
+@dataclass(frozen=True)
+class PilotMatch:
+    """Resultado pesquisado, com categoria e município de referência."""
+
+    category: str
+    query: str
+    normalized_url: str
+    result: SearchResult
+    municipality: str
+    state: str
+    context_match: bool | None = None
+    context_evidence: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class PilotQueryError:
+    query: str
+    message: str
+
+
+@dataclass(frozen=True)
+class PilotMunicipalityReport:
+    queries: tuple[str, ...]
+    matches: tuple[PilotMatch, ...]
+    errors: tuple[PilotQueryError, ...]
+    group_preview_records: tuple[dict, ...]
+    selected_group_url: str | None
+    third_query_kind: str
 
 
 def pilot_stale_after_days(category):
@@ -82,8 +112,64 @@ def _result_payload(result):
     }
 
 
+def build_pilot_vacancy_query(municipality_name, state):
+    """Pesquisa vagas/páginas de carreira com cidade e UF no texto."""
+    if not isinstance(municipality_name, str) or not municipality_name.strip():
+        raise ValueError("Nome de município inválido.")
+    if not isinstance(state, str) or not re.fullmatch(r"[A-Za-z]{2}", state.strip()):
+        raise ValueError("UF inválida.")
+
+    query = (
+        f'"{municipality_name.strip()}" "{state.strip().upper()}" '
+        '("vaga de emprego" OR "vagas abertas" OR "estamos contratando" '
+        'OR "processo seletivo") '
+        '("envie currículo" OR "candidate-se" OR "trabalhe conosco" '
+        'OR carreiras) '
+        "-site:facebook.com -site:instagram.com"
+    )
+    if len(query) > MAX_QUERY_LENGTH:
+        raise ValueError("A consulta municipal ultrapassou o limite permitido.")
+    return query
+
+
+def build_pilot_social_group_query(municipality_name, state):
+    """Pesquisa somente grupos públicos indexados, não conteúdo privado."""
+    if not isinstance(municipality_name, str) or not municipality_name.strip():
+        raise ValueError("Nome de município inválido.")
+    if not isinstance(state, str) or not re.fullmatch(r"[A-Za-z]{2}", state.strip()):
+        raise ValueError("UF inválida.")
+
+    query = (
+        'site:facebook.com/groups/ '
+        f'"{municipality_name.strip()}" "{state.strip().upper()}" '
+        '("vaga de emprego" OR "vagas abertas" OR "estamos contratando" '
+        'OR "processo seletivo")'
+    )
+    if len(query) > MAX_QUERY_LENGTH:
+        raise ValueError("A consulta social municipal ultrapassou o limite permitido.")
+    return query
+
+
+def build_pilot_official_query(municipality_name, state):
+    """Pesquisa SINE e estruturas públicas locais como terceira consulta."""
+    if not isinstance(municipality_name, str) or not municipality_name.strip():
+        raise ValueError("Nome de município inválido.")
+    if not isinstance(state, str) or not re.fullmatch(r"[A-Za-z]{2}", state.strip()):
+        raise ValueError("UF inválida.")
+
+    query = (
+        f'"{municipality_name.strip()}" "{state.strip().upper()}" '
+        '(SINE OR FGTAS OR "agência do trabalhador" '
+        'OR "secretaria do trabalho") '
+        '(vagas OR oportunidades OR emprego)'
+    )
+    if len(query) > MAX_QUERY_LENGTH:
+        raise ValueError("A consulta de fontes públicas ultrapassou o limite permitido.")
+    return query
+
+
 def classify_pilot_result(result, quality, municipality_name, state):
-    """Classifica o resultado sem confundir localização com atualidade."""
+    """Classifica resultado por tipo, localidade e atualidade."""
     location_confirmed = result_matches_municipality(
         result,
         municipality_name,
@@ -110,8 +196,33 @@ def classify_pilot_result(result, quality, municipality_name, state):
     )
 
 
+def _run_pilot_query(search_engine, query, category, municipality):
+    """Executa uma chamada e retorna achados/erros sem fazer persistência."""
+    matches = []
+    try:
+        results = search_engine.search(query, limit=RESULTS_PER_QUERY)
+    except SearchProviderError as exc:
+        return (), (PilotQueryError(query=query, message=str(exc)),)
+
+    for result in results:
+        if not isinstance(result, SearchResult):
+            raise TypeError("O provedor retornou um resultado inválido.")
+        normalized_url = normalize_search_url(result.url)
+        matches.append(
+            PilotMatch(
+                category=category,
+                query=query,
+                normalized_url=normalized_url,
+                result=result,
+                municipality=municipality.name,
+                state=municipality.state,
+            )
+        )
+    return tuple(matches), ()
+
+
 def collect_group_post_previews(matches, municipality_name, state):
-    """Extrai e avalia separadamente posts visíveis nos snippets dos grupos."""
+    """Extrai prévias com autor/data de grupos, sem inventar permalink."""
     records = []
     seen = set()
     for match in matches:
@@ -150,15 +261,22 @@ def collect_group_post_previews(matches, municipality_name, state):
     return records
 
 
+def _is_eligible_group_preview(quality):
+    return (
+        quality.get("vacancy_signals") is True
+        and quality.get("location_status") == "consistent"
+        and quality.get("date_status") in {"recent", "unknown"}
+    )
+
+
 def select_relevant_group_urls(matches, municipality_name, state):
-    """Escolhe um único grupo com maior evidência útil para busca contextual."""
+    """Seleciona grupo apenas quando o próprio post comprova cidade/UF e vaga.
+
+    O nome do grupo não é usado como prova da localidade. Isso evita que um
+    grupo regional ou com nome de cidade contamine posts de outras cidades.
+    """
     candidates = []
     seen = set()
-    city = plain(municipality_name)
-    state_pattern = re.compile(
-        rf"(?<![A-Z]){re.escape(state.upper())}(?![A-Z])",
-        re.IGNORECASE,
-    )
 
     for position, match in enumerate(matches):
         if _value(match, "category") != "social:facebook":
@@ -169,50 +287,26 @@ def select_relevant_group_urls(matches, municipality_name, state):
             continue
         seen.add(group_url)
 
-        group_text = " ".join((
-            str(_value(result, "title") or ""),
-            str(_value(result, "snippet") or ""),
-        ))
-        normalized_group_text = plain(group_text)
-        city_mentioned = bool(city and re.search(
-            rf"\b{re.escape(city)}\b", normalized_group_text
-        ))
-        state_mentioned = bool(state_pattern.search(group_text))
-
-        previews = extract_facebook_group_post_previews(result)
-        assessed = [
-            assess_facebook_group_post_preview(
+        eligible = []
+        for preview in extract_facebook_group_post_previews(result):
+            quality = assess_facebook_group_post_preview(
                 preview,
                 municipality_name=municipality_name,
                 state=state,
                 stale_after_days=SOCIAL_STALE_AFTER_DAYS,
             )
-            for preview in previews
-        ]
-        recent_local = sum(
-            item["vacancy_signals"]
-            and item["location_status"] == "consistent"
-            and item["date_status"] == "recent"
-            for item in assessed
+            if _is_eligible_group_preview(quality):
+                eligible.append(quality)
+
+        if not eligible:
+            continue
+
+        recent_count = sum(item.get("date_status") == "recent" for item in eligible)
+        latest_date = max(
+            (item.get("publication_date") or "" for item in eligible),
+            default="",
         )
-        local_candidates = sum(
-            item["vacancy_signals"]
-            and item["location_status"] == "consistent"
-            for item in assessed
-        )
-        vacancy_previews = sum(item["vacancy_signals"] for item in assessed)
-        job_language = any(term in normalized_group_text for term in (
-            "vaga", "vagas", "emprego", "contratando", "oportunidade",
-        ))
-        score = (
-            recent_local,
-            local_candidates,
-            vacancy_previews,
-            int(city_mentioned and state_mentioned),
-            int(city_mentioned),
-            int(job_language),
-            -position,
-        )
+        score = (recent_count, len(eligible), latest_date, -position)
         candidates.append((score, group_url))
 
     if not candidates:
@@ -222,62 +316,134 @@ def select_relevant_group_urls(matches, municipality_name, state):
 
 
 def select_group_post_context(group_preview_records, group_url):
-    """Retorna autor/texto de uma prévia elegível, sem transportar a data.
+    """Escolhe a prévia local mais recente para buscar seu permalink.
 
-    A prévia serve apenas para localizar o permalink. Sua data e sua
-    localidade não são usadas como evidência do conteúdo encontrado depois.
-    Só são elegíveis posts com sinais de vaga, cidade/UF consistentes e data
-    recente ou não comprovada. Posts antigos/futuros não orientam a busca.
+    A data e a localidade da prévia não são transferidas para o resultado
+    encontrado. O permalink terá de fornecer sua própria evidência.
     """
     eligible = []
     for item in group_preview_records:
         if item.get("group_url") != group_url:
             continue
         quality = item.get("quality") or {}
-        if not quality.get("vacancy_signals"):
-            continue
-        if quality.get("location_status") != "consistent":
-            continue
-        if quality.get("date_status") not in {"recent", "unknown"}:
+        if not _is_eligible_group_preview(quality):
             continue
         preview = item.get("preview")
         if preview is None:
             continue
         eligible.append((
             0 if quality.get("date_status") == "recent" else 1,
+            quality.get("publication_date") or "",
             preview,
         ))
 
     if not eligible:
         return None
-    eligible.sort(key=lambda pair: pair[0])
-    preview = eligible[0][1]
-    # Intencionalmente não inclui published_at nem qualquer campo de data.
-    return {
-        "author": preview.author,
-        "text": preview.text,
-    }
+    # Prioriza data recente e, entre elas, a publicação mais nova.
+    # Prévias sem data comprovada ficam em segundo lugar.
+    eligible.sort(key=lambda entry: entry[1], reverse=True)
+    eligible.sort(key=lambda entry: entry[0])
+    preview = eligible[0][2]
+    return {"author": preview.author, "text": preview.text}
 
 
-def complementary_group_query_limit(group_preview_records, group_url, post_context):
-    """Evita busca genérica quando existe prévia mas nenhuma é elegível.
+def search_municipality_pilot(search_engine, municipality):
+    """Executa o plano adaptativo com no máximo três chamadas para a cidade."""
+    core_query = build_pilot_vacancy_query(municipality.name, municipality.state)
+    social_query = build_pilot_social_group_query(municipality.name, municipality.state)
 
-    Se o grupo não trouxe prévia de vaga, a consulta genérica pode descobrir
-    outros posts. Se trouxe prévia(s), exige contexto elegível para relacionar
-    um permalink a elas; sem contexto, a consulta complementar é desativada.
-    """
-    has_vacancy_preview = any(
-        item.get("group_url") == group_url
-        and (item.get("quality") or {}).get("vacancy_signals")
-        for item in group_preview_records
+    core_matches, core_errors = _run_pilot_query(
+        search_engine,
+        core_query,
+        f"municipality:{municipality.state}",
+        municipality,
     )
-    if has_vacancy_preview and post_context is None:
-        return 0
-    return MAX_COMPLEMENTARY_GROUP_QUERIES
+    social_matches, social_errors = _run_pilot_query(
+        search_engine,
+        social_query,
+        "social:facebook",
+        municipality,
+    )
+
+    previews = collect_group_post_previews(
+        social_matches,
+        municipality.name,
+        municipality.state,
+    )
+    group_urls = select_relevant_group_urls(
+        social_matches,
+        municipality.name,
+        municipality.state,
+    )
+    selected_group = group_urls[0] if group_urls else None
+    post_context = (
+        select_group_post_context(previews, selected_group)
+        if selected_group else None
+    )
+
+    queries = [core_query, social_query]
+    matches = list(core_matches) + list(social_matches)
+    errors = list(core_errors) + list(social_errors)
+
+    if selected_group and post_context:
+        third_query_kind = "facebook_permalink"
+        social_report = search_facebook_group_posts(
+            search_engine,
+            [selected_group],
+            municipality.name,
+            municipality.state,
+            limit=RESULTS_PER_QUERY,
+            max_group_queries=1,
+            post_context=post_context,
+        )
+        queries.extend(social_report.queries)
+        errors.extend(
+            PilotQueryError(query=item.query, message=item.message)
+            for item in social_report.errors
+        )
+        matches.extend(
+            PilotMatch(
+                category=item.category,
+                query=item.query,
+                normalized_url=item.normalized_url,
+                result=item.result,
+                municipality=item.municipality,
+                state=item.state,
+                context_match=item.context_match,
+                context_evidence=item.context_evidence,
+            )
+            for item in social_report.matches
+        )
+    else:
+        third_query_kind = "official_sources"
+        official_query = build_pilot_official_query(
+            municipality.name,
+            municipality.state,
+        )
+        official_matches, official_errors = _run_pilot_query(
+            search_engine,
+            official_query,
+            f"official_sources:{municipality.state}",
+            municipality,
+        )
+        queries.append(official_query)
+        matches.extend(official_matches)
+        errors.extend(official_errors)
+
+    if len(queries) > MAX_QUERIES_PER_MUNICIPALITY:
+        raise RuntimeError("O plano excedeu três consultas para um município.")
+
+    return PilotMunicipalityReport(
+        queries=tuple(queries),
+        matches=tuple(matches),
+        errors=tuple(errors),
+        group_preview_records=tuple(previews),
+        selected_group_url=selected_group,
+        third_query_kind=third_query_kind,
+    )
 
 
 def _group_preview_status(quality):
-    """Texto de status que deixa explícita a falta de permalink individual."""
     classification = quality.get("classification")
     if classification == "possible_recent_needs_permalink":
         return (
@@ -306,8 +472,7 @@ def main() -> int:
         print("ERRO: o piloto exige PUBLISHING_ENABLED=false.", file=sys.stderr)
         return 2
 
-    # Este script não importa nem chama init_db, save_discovery_result
-    # ou qualquer rotina de persistência.
+    # Este módulo não importa DB/repository nem chama qualquer persistência.
     catalog = {item.code: item for item in load_brazilian_municipalities()}
     missing = [code for code in PILOT_MUNICIPALITY_CODES if code not in catalog]
     if missing:
@@ -317,9 +482,9 @@ def main() -> int:
         )
         return 2
 
-    coordinator = NationalDiscoveryCoordinator(
-        SearchEngine([TavilySearchProvider()])
-    )
+    provider = TavilySearchProvider(max_calls=PILOT_MAX_CALLS)
+    search_engine = SearchEngine([provider])
+
     total_queries = 0
     total_matches = 0
     total_current = 0
@@ -328,7 +493,6 @@ def main() -> int:
     total_future = 0
     total_unverified = 0
     total_errors = 0
-    total_social_posts = 0
     total_group_preview_posts = 0
     total_group_preview_recent = 0
     total_group_preview_unknown = 0
@@ -338,24 +502,14 @@ def main() -> int:
 
     print("PILOTO MUNICIPAL — ROBÔ 2")
     print("MODO: SOMENTE PESQUISA E RELATÓRIO; SEM ACESSO AO BANCO")
-    print(
-        "Escopo: 5 municípios (um por região); "
-        "até 3 consultas por município; até 3 resultados por consulta."
-    )
-    print(
-        "Busca complementar: no máximo 1 consulta direcionada "
-        "ao grupo público mais relevante por município."
-    )
-    print("Limite total: até 15 consultas.")
+    print("Escopo: 5 municípios, até 3 consultas por município.")
+    print("Estratégia: vagas/carreiras + grupos públicos + permalink ou fontes oficiais.")
+    print(f"Limite global: {PILOT_MAX_CALLS} chamadas Tavily.")
     print(
         f"Atualidade: redes sociais até {SOCIAL_STALE_AFTER_DAYS} dias; "
         f"demais fontes até {DEFAULT_STALE_AFTER_DAYS} dias."
     )
-    print("Posts extraídos de prévias de grupos: revisão separada; sem permalink inventado.")
-    print("Persistência: NÃO")
-    print("Extração automática: NÃO")
-    print("Criação de candidatos: NÃO")
-    print("Publicação: DESATIVADA")
+    print("Persistência: NÃO | Extração: NÃO | Candidatos: NÃO | Publicação: DESATIVADA")
     print("")
 
     for code in PILOT_MUNICIPALITY_CODES:
@@ -365,73 +519,30 @@ def main() -> int:
             f"(IBGE {municipality.code})"
         )
         try:
-            report = coordinator.search_municipality(
-                municipality,
-                limit_per_query=RESULTS_PER_QUERY,
-            )
-            group_preview_records = collect_group_post_previews(
-                report.matches,
-                municipality.name,
-                municipality.state,
-            )
-            group_urls = select_relevant_group_urls(
-                report.matches,
-                municipality.name,
-                municipality.state,
-            )
-            post_context = (
-                select_group_post_context(group_preview_records, group_urls[0])
-                if group_urls else None
-            )
-            complementary_query_limit = (
-                complementary_group_query_limit(
-                    group_preview_records,
-                    group_urls[0] if group_urls else None,
-                    post_context,
-                )
-                if group_urls else MAX_COMPLEMENTARY_GROUP_QUERIES
-            )
-            social_report = search_facebook_group_posts(
-                coordinator.search_engine,
-                group_urls,
-                municipality.name,
-                municipality.state,
-                limit=RESULTS_PER_QUERY,
-                max_group_queries=complementary_query_limit,
-                post_context=post_context,
-            )
-
-            pilot_matches = list(report.matches)
-            pilot_matches.extend(social_report.matches)
-            query_count = len(report.queries) + len(social_report.queries)
+            report = search_municipality_pilot(search_engine, municipality)
+            query_count = len(report.queries)
             total_queries += query_count
-            total_matches += len(pilot_matches)
-            total_social_posts += len(social_report.matches)
-            total_group_preview_posts += len(group_preview_records)
+            total_matches += len(report.matches)
+            total_group_preview_posts += len(report.group_preview_records)
 
             print(f"  Consultas executadas: {query_count}")
-            print(f"  Resultados encontrados: {len(pilot_matches)}")
+            print(f"  Resultados encontrados: {len(report.matches)}")
             print(
-                "  Permalinks individuais encontrados na busca "
-                f"complementar: {len(social_report.matches)}"
-            )
-            print(
-                "  Posts de vagas separados das prévias de grupos "
-                f"(sem permalink individual): {len(group_preview_records)}"
-            )
-            if group_urls:
-                print(f"  Grupo selecionado para busca de permalinks: {group_urls[0]}")
-                print(
-                    "  Contexto de prévia usado na busca: "
-                    + ("SIM (autor/termos; data não transportada)" if post_context else "NÃO")
+                "  Estratégia da terceira consulta: "
+                + (
+                    "localizar permalink individual de prévia elegível"
+                    if report.third_query_kind == "facebook_permalink"
+                    else "SINE e fontes públicas/locais"
                 )
+            )
+            if report.selected_group_url:
+                print(f"  Grupo selecionado após validar posts locais recentes: {report.selected_group_url}")
             else:
-                print("  Grupo selecionado para busca de permalinks: nenhum")
+                print("  Grupo selecionado para busca complementar: nenhum (sem prévia local elegível)")
 
-            for index, match in enumerate(pilot_matches, start=1):
-                result = _value(match, "result", {})
-                payload = _result_payload(result)
-                category = _value(match, "category")
+            for index, match in enumerate(report.matches, start=1):
+                payload = _result_payload(match.result)
+                category = match.category
                 stale_after_days = pilot_stale_after_days(category)
                 quality = assess_discovery(
                     payload,
@@ -439,6 +550,12 @@ def main() -> int:
                     state=municipality.state,
                     stale_after_days=stale_after_days,
                 )
+                strict_match = result_matches_municipality(
+                    payload,
+                    municipality.name,
+                    municipality.state,
+                )
+                quality["strict_municipality_match"] = strict_match
                 quality["stale_after_days"] = stale_after_days
                 status, classification = classify_pilot_result(
                     payload,
@@ -466,24 +583,19 @@ def main() -> int:
                     "status": status,
                     "classification": classification,
                     "category": category,
-                    "query": _value(match, "query"),
-                    "normalized_url": _value(match, "normalized_url"),
+                    "query": match.query,
+                    "normalized_url": match.normalized_url,
                     "title": payload["title"],
                     "url": payload["url"],
                     "snippet": payload["snippet"],
                     "provider": payload["provider"],
+                    "context_match": match.context_match,
+                    "context_evidence": list(match.context_evidence),
                     "quality_assessment": quality,
                 }
-                if category == "social:facebook_post":
-                    record["context_match"] = _value(match, "context_match", None)
-                    record["context_evidence"] = list(
-                        _value(match, "context_evidence", ()) or ()
-                    )
                 print("  " + json.dumps(record, ensure_ascii=False))
 
-            # Cada post extraído do snippet recebe avaliação própria. A URL
-            # abaixo é sempre a do grupo; individual_post_url fica nula.
-            for index, item in enumerate(group_preview_records, start=1):
+            for index, item in enumerate(report.group_preview_records, start=1):
                 preview = item["preview"]
                 quality = item["quality"]
                 classification = quality["classification"]
@@ -519,10 +631,9 @@ def main() -> int:
                     record, ensure_ascii=False
                 ))
 
-            all_errors = tuple(report.errors) + tuple(social_report.errors)
-            if all_errors:
-                total_errors += len(all_errors)
-                for error in all_errors:
+            if report.errors:
+                total_errors += len(report.errors)
+                for error in report.errors:
                     print(f"  AVISO na consulta: {error.message}")
             else:
                 print("  Erros de consulta: 0")
@@ -537,30 +648,18 @@ def main() -> int:
         "(Norte, Nordeste, Centro-Oeste, Sudeste e Sul)"
     )
     print(f"Consultas executadas: {total_queries}")
+    print(f"Chamadas HTTP Tavily contabilizadas: {provider.calls_made}")
     print(f"Resultados encontrados: {total_matches}")
-    print(
-        "Permalinks individuais encontrados na busca complementar: "
-        f"{total_social_posts}"
-    )
-    print(
-        "Posts com sinais de vaga extraídos separadamente das prévias de grupos: "
-        f"{total_group_preview_posts}"
-    )
-    print(
-        "Pré-vagas recentes com cidade/UF consistentes, mas sem permalink individual: "
-        f"{total_group_preview_recent}"
-    )
-    print(
-        "Pré-vagas com data não comprovada e sem permalink individual: "
-        f"{total_group_preview_unknown}"
-    )
+    print(f"Pré-vagas extraídas de grupos públicos: {total_group_preview_posts}")
+    print(f"Pré-vagas recentes com cidade/UF consistentes, sem permalink: {total_group_preview_recent}")
+    print(f"Pré-vagas com data não comprovada, sem permalink: {total_group_preview_unknown}")
     print(f"Posts extraídos com data antiga: {total_group_preview_stale}")
     print(f"Posts extraídos com data futura inválida: {total_group_preview_future}")
-    print(f"Posts extraídos sem confirmação estrita de localidade: {total_group_preview_unverified}")
-    print(f"Vagas municipais com data recente confirmada por permalink: {total_current}")
-    print(f"Vagas municipais com data não comprovada por permalink: {total_date_unknown}")
-    print(f"Vagas municipais com data antiga por permalink: {total_stale}")
-    print(f"Vagas municipais com data futura inválida por permalink: {total_future}")
+    print(f"Posts sem confirmação estrita de localidade: {total_group_preview_unverified}")
+    print(f"Vagas municipais recentes confirmadas por permalink: {total_current}")
+    print(f"Vagas municipais com data não comprovada: {total_date_unknown}")
+    print(f"Vagas municipais com data antiga: {total_stale}")
+    print(f"Vagas municipais com data futura inválida: {total_future}")
     print(f"Resultados sem confirmação municipal estrita: {total_unverified}")
     print(f"Erros/avisos: {total_errors}")
     print("Banco de dados consultado ou alterado: NÃO")
