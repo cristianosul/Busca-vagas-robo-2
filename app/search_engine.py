@@ -302,10 +302,10 @@ class TavilySearchProvider:
                 "O Tavily recusou a autenticação. Verifique a chave API."
             )
         if response.status_code in (429, 432):
-          raise SearchQuotaExhausted(
-            f"O Tavily informou limite ou cota esgotada "
-            f"(HTTP {response.status_code}). "
-            "A execução foi interrompida para evitar novas tentativas."
+            raise SearchQuotaExhausted(
+                f"Limite ou cota do Tavily atingida "
+                f"(HTTP {response.status_code}). "
+                "A execução foi interrompida para evitar novas tentativas."
             )
         if response.status_code >= 500:
             raise SearchProviderError(
