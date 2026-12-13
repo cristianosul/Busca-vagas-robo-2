@@ -188,6 +188,7 @@ def test_municipality_plan_uses_third_call_for_permalink_when_local_preview_exis
     )
 
     assert len(engine.calls) == 3
+    assert engine.calls[2][1] == 10
     assert len(report.queries) == 3
     assert report.third_query_kind == "facebook_permalink"
     assert report.selected_group_url == group_url
