@@ -17,6 +17,16 @@ import re
 import sys
 from dataclasses import dataclass
 
+from app.search_engine import (
+    MAX_QUERY_LENGTH,
+    SearchEngine,
+    SearchProviderError,
+    SearchQuotaExhausted,
+    SearchResult,
+    TavilySearchProvider,
+    normalize_search_url,
+)
+
 from app.discovery_quality import (
     assess_discovery,
     result_matches_municipality,
@@ -202,6 +212,8 @@ def _run_pilot_query(search_engine, query, category, municipality):
     matches = []
     try:
         results = search_engine.search(query, limit=RESULTS_PER_QUERY)
+    except SearchQuotaExhausted:
+        raise
     except SearchProviderError as exc:
         return (), (PilotQueryError(query=query, message=str(exc)),)
 
