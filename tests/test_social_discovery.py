@@ -442,3 +442,49 @@ def test_context_search_still_executes_only_one_query_per_municipality():
     )
     assert len(engine.calls) == 1
     assert len(report.queries) == 1
+
+
+def test_group_query_uses_distinctive_terms_from_entire_post():
+    context = {
+        "author": "Gabriela Nery",
+        "text": (
+            "Estamos contratando! Vagas abertas, envie seu currículo. "
+            "Motorista CNH categoria B para Pacaembu Autopeças "
+            "em Caxias do Sul RS."
+        ),
+    }
+
+    query = build_facebook_group_posts_query(
+        "https://www.facebook.com/groups/123456",
+        "Caxias do Sul",
+        "RS",
+        post_context=context,
+    )
+
+    assert '"Gabriela Nery"' in query
+    assert "Pacaembu" in query
+    assert "Autopeças" in query
+    assert len(query) <= 300
+
+
+def test_group_query_does_not_depend_only_on_opening_words():
+    context = {
+        "author": "RH Serra",
+        "text": (
+            "Estamos contratando e temos vagas abertas. "
+            "Oportunidade para operador de empilhadeira "
+            "na empresa Metalúrgica Exemplo em Caxias do Sul RS."
+        ),
+    }
+
+    query = build_facebook_group_posts_query(
+        "https://www.facebook.com/groups/123456",
+        "Caxias do Sul",
+        "RS",
+        post_context=context,
+    )
+
+    assert "empilhadeira" in query
+    assert "Metalúrgica" in query
+    assert len(query) <= 300
+    
