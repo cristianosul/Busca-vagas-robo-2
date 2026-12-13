@@ -14,9 +14,9 @@ from app.discovery_quality import plain
 from app.search_engine import (
     MAX_QUERY_LENGTH,
     SearchProviderError,
+    SearchQuotaExhausted,
     SearchResult,
 )
-
 
 MAX_GROUP_QUERIES_PER_MUNICIPALITY = 1
 MAX_GROUP_IDENTIFIER_LENGTH = 100
