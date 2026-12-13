@@ -37,6 +37,9 @@ class SearchProviderError(RuntimeError):
     """Falha operacional de um provedor de pesquisa."""
 
 
+class SearchQuotaExhausted(SearchProviderError):
+    """Cota ou limite de chamadas do provedor foi atingido."""
+
 def normalize_search_url(url: str) -> str:
     """Valida e normaliza uma URL HTTPS encontrada na pesquisa."""
 
@@ -298,9 +301,11 @@ class TavilySearchProvider:
             raise SearchProviderError(
                 "O Tavily recusou a autenticação. Verifique a chave API."
             )
-        if response.status_code == 429:
-            raise SearchProviderError(
-                "Limite de utilização do Tavily atingido."
+        if response.status_code in (429, 432):
+          raise SearchQuotaExhausted(
+            f"O Tavily informou limite ou cota esgotada "
+            f"(HTTP {response.status_code}). "
+            "A execução foi interrompida para evitar novas tentativas."
             )
         if response.status_code >= 500:
             raise SearchProviderError(
@@ -394,9 +399,11 @@ class SearchEngine:
                     query,
                     limit=min(remaining, TAVILY_MAX_RESULTS),
                 )
+            except SearchQuotaExhausted:
+              raise
             except SearchProviderError as exc:
-                provider_errors.append(exc)
-                continue
+              provider_errors.append(exc)
+              continue
 
             successful_providers += 1
             for result in provider_results:
