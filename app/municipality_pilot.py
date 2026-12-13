@@ -429,7 +429,7 @@ def search_municipality_pilot(search_engine, municipality):
             [selected_group],
             municipality.name,
             municipality.state,
-            limit=RESULTS_PER_QUERY,
+            limit=PERMALINK_RESULTS_PER_QUERY,
             max_group_queries=1,
             post_context=post_context,
         )
