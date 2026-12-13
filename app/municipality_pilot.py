@@ -269,6 +269,42 @@ def _is_eligible_group_preview(quality):
     )
 
 
+def complementary_group_query_limit(
+    group_preview_records,
+    group_url,
+    post_context,
+):
+    """Define se a busca complementar no grupo pode ser executada.
+
+    Sem prévia de vaga, permite uma consulta genérica.
+    Com prévia de vaga, exige contexto individual válido.
+    """
+    has_vacancy_preview = any(
+        item.get("group_url") == group_url
+        and (item.get("quality") or {}).get("vacancy_signals") is True
+        for item in group_preview_records
+    )
+
+    if not has_vacancy_preview:
+        return 1
+
+    if not isinstance(post_context, dict):
+        return 0
+
+    author = post_context.get("author")
+    text = post_context.get("text")
+
+    if (
+        isinstance(author, str)
+        and author.strip()
+        and isinstance(text, str)
+        and text.strip()
+    ):
+        return 1
+
+    return 0
+
+
 def select_relevant_group_urls(matches, municipality_name, state):
     """Seleciona grupo apenas quando o próprio post comprova cidade/UF e vaga.
 
