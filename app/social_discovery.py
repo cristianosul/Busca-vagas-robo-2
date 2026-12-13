@@ -141,33 +141,55 @@ def _normalized_searchable_text(value):
 
 
 def _context_profile(post_context):
-    """Normaliza autor e seleciona termos úteis para conferir a publicação."""
+    """Extrai termos relevantes de todo o texto da prévia."""
     if post_context is None:
         return "", ()
+
     if not isinstance(post_context, dict):
         raise ValueError("O contexto da publicação deve ser um dicionário.")
 
     author = post_context.get("author", "")
     text = post_context.get("text", "")
+
     if not isinstance(author, str) or not isinstance(text, str):
         raise ValueError("Autor e texto do contexto precisam ser textos.")
 
     normalized_author = " ".join(author.split()).strip()
+
     words = re.findall(r"[A-Za-zÀ-ÿ0-9]+", text)
     distinctive = []
     seen = set()
+
+    generic_terms = {
+        "aberta", "abertas", "contratacao", "contratando",
+        "contrata", "emprego", "empregos", "trabalho",
+        "oportunidade", "oportunidades", "recrutamento",
+        "recrutando", "selecao", "seletivo", "aberto",
+        "empresa", "empresas", "curriculo", "curriculos",
+        "interessados", "interessadas",
+    }
+
     for word in words:
         normalized = plain(word)
-        if len(normalized) < 3 or normalized in _CONTEXT_STOPWORDS:
+
+        if len(normalized) < 4:
             continue
+
+        if normalized in _CONTEXT_STOPWORDS or normalized in generic_terms:
+            continue
+
         if normalized in seen:
             continue
+
         seen.add(normalized)
         distinctive.append(word)
-        if len(distinctive) >= 5:
-            break
-    return normalized_author, tuple(distinctive)
 
+    # Prioriza nomes de empresas, funções e termos mais específicos,
+    # mesmo quando aparecem depois no texto da publicação.
+    distinctive.sort(key=lambda word: len(plain(word)), reverse=True)
+
+    return normalized_author, tuple(distinctive[:8])
+ 
 
 def _context_search_terms(post_context):
     """Gera termos de consulta sem copiar o texto inteiro da vaga."""
