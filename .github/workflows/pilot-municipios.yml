@@ -12,7 +12,7 @@ concurrency:
 
 jobs:
   pilot:
-    name: Pesquisar 5 municípios e conferir até 10 páginas originais
+    name: Pesquisar 5 municípios e conferir até 25 páginas originais
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
@@ -21,7 +21,7 @@ jobs:
       FIRECRAWL_API_KEY: ${{ secrets.FIRECRAWL_API_KEY }}
       TAVILY_MAX_CALLS_PER_RUN: "15"
       EXA_MAX_CALLS_PER_RUN: "15"
-      FIRECRAWL_MAX_CALLS_PER_RUN: "15"
+      FIRECRAWL_MAX_CALLS_PER_RUN: "25"
       PUBLISHING_ENABLED: "false"
       PYTHONUNBUFFERED: "1"
 
@@ -48,7 +48,7 @@ jobs:
           test "$PUBLISHING_ENABLED" = "false"
           test "$TAVILY_MAX_CALLS_PER_RUN" = "15"
           test "$EXA_MAX_CALLS_PER_RUN" = "15"
-          test "$FIRECRAWL_MAX_CALLS_PER_RUN" = "15"
+          test "$FIRECRAWL_MAX_CALLS_PER_RUN" = "25"
 
       - name: Executar piloto protegido com verificação original (somente leitura)
         run: python -m app.municipality_pilot_verified
