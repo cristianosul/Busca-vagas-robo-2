@@ -1,18 +1,23 @@
+"""Orquestrador nacional limitado do Busca Vagas — Robô 2.
+
+A pesquisa preserva o teto explícito de consultas Tavily. Exa e Firecrawl,
+quando configurados, usam seus próprios tetos por execução como fallback.
+O registro completo do catálogo continua sendo uma operação explícita.
 """
-Orquestrador nacional limitado do Busca Vagas — Robô 2.
-A ordem dos municípios é geograficamente equilibrada; o teto Tavily da D1
-permanece obrigatório. O registro completo continua sendo operação explícita.
-"""
+
 import argparse
 import logging
 import os
 
 from app.municipality_scheduler import (
-    get_batch_progress, init_municipality_scheduler,
-    recover_interrupted_municipalities, register_municipality_batch,
+    get_batch_progress,
+    init_municipality_scheduler,
+    recover_interrupted_municipalities,
+    register_municipality_batch,
 )
 from app.national_discovery import (
-    MAX_MUNICIPALITIES_PER_BATCH, NationalDiscoveryCoordinator,
+    MAX_MUNICIPALITIES_PER_BATCH,
+    NationalDiscoveryCoordinator,
     load_brazilian_municipalities,
 )
 from app.municipality_distribution import balance_municipalities
@@ -37,7 +42,6 @@ def _batch_count(total):
 
 
 def municipality_batch_count() -> int:
-    """Retorna a quantidade de lotes do catálogo geograficamente equilibrado."""
     return _batch_count(len(_balanced_catalog()))
 
 
@@ -59,9 +63,21 @@ def register_all_municipalities() -> dict:
 
 
 def _validate_run_limits(max_municipalities: int, max_queries: int) -> None:
-    if isinstance(max_municipalities, bool) or not isinstance(max_municipalities, int) or not 1 <= max_municipalities <= MAX_RUN_MUNICIPALITIES:
-        raise ValueError(f"max_municipalities deve ficar entre 1 e {MAX_RUN_MUNICIPALITIES}.")
-    if isinstance(max_queries, bool) or not isinstance(max_queries, int) or max_queries < 2 or max_queries > MAX_RUN_QUERIES or max_queries % 2:
+    if (
+        isinstance(max_municipalities, bool)
+        or not isinstance(max_municipalities, int)
+        or not 1 <= max_municipalities <= MAX_RUN_MUNICIPALITIES
+    ):
+        raise ValueError(
+            f"max_municipalities deve ficar entre 1 e {MAX_RUN_MUNICIPALITIES}."
+        )
+    if (
+        isinstance(max_queries, bool)
+        or not isinstance(max_queries, int)
+        or max_queries < 2
+        or max_queries > MAX_RUN_QUERIES
+        or max_queries % 2
+    ):
         raise ValueError(f"max_queries deve ser par entre 2 e {MAX_RUN_QUERIES}.")
 
 
@@ -70,13 +86,31 @@ def _municipality_batch(municipalities, batch_index: int):
     return municipalities[start:start + MAX_MUNICIPALITIES_PER_BATCH]
 
 
-def run_next_batch(*, max_municipalities=DEFAULT_RUN_MUNICIPALITIES,
-                   max_queries=DEFAULT_MAX_QUERIES,
-                   limit_per_query=DEFAULT_RESULTS_PER_QUERY) -> dict:
+def _provider_keys_configured() -> bool:
+    return any(
+        os.getenv(key, "").strip()
+        for key in ("TAVILY_API_KEY", "EXA_API_KEY", "FIRECRAWL_API_KEY")
+    )
+
+
+def run_next_batch(
+    *,
+    max_municipalities=DEFAULT_RUN_MUNICIPALITIES,
+    max_queries=DEFAULT_MAX_QUERIES,
+    limit_per_query=DEFAULT_RESULTS_PER_QUERY,
+) -> dict:
     """Pesquisa o primeiro lote pendente; nunca registra o catálogo inteiro."""
     _validate_run_limits(max_municipalities, max_queries)
-    if isinstance(limit_per_query, bool) or not isinstance(limit_per_query, int) or not 1 <= limit_per_query <= 10:
+    if (
+        isinstance(limit_per_query, bool)
+        or not isinstance(limit_per_query, int)
+        or not 1 <= limit_per_query <= 10
+    ):
         raise ValueError("limit_per_query deve ficar entre 1 e 10.")
+    if not _provider_keys_configured():
+        raise ValueError(
+            "Configure ao menos uma chave: TAVILY_API_KEY, EXA_API_KEY ou FIRECRAWL_API_KEY."
+        )
 
     municipalities = _balanced_catalog()
     total_batches = municipality_batch_count()
@@ -114,48 +148,80 @@ def run_next_batch(*, max_municipalities=DEFAULT_RUN_MUNICIPALITIES,
 
     if blocked_batch is not None:
         return {
-            "status": "batch_in_progress", "registration": registration,
-            "batch_index": blocked_batch, "worker": None, "query_budget": 0,
+            "status": "batch_in_progress",
+            "registration": registration,
+            "batch_index": blocked_batch,
+            "worker": None,
+            "query_budget": 0,
             "query_budget_note": "Nenhuma consulta foi iniciada; há reservas ativas no lote.",
         }
     if selected_batch is None:
         return {
-            "status": "no_pending_municipalities", "registration": registration,
-            "batch_index": None, "worker": None, "query_budget": 0,
+            "status": "no_pending_municipalities",
+            "registration": registration,
+            "batch_index": None,
+            "worker": None,
+            "query_budget": 0,
         }
 
     allowed_attempts = min(max_municipalities, max_queries // 2)
-    budget = allowed_attempts * 2
-    provider = TavilySearchProvider(max_calls=budget)
-    coordinator = NationalDiscoveryCoordinator(SearchEngine([provider]))
+    tavily_budget = allowed_attempts * 2
+    tavily_provider = TavilySearchProvider(max_calls=tavily_budget)
+    search_engine = SearchEngine([tavily_provider], fallback_max_calls=tavily_budget)
+    coordinator = NationalDiscoveryCoordinator(search_engine)
     stats = run_worker(
-        coordinator, batch_index=selected_batch,
-        max_municipalities=allowed_attempts, limit_per_query=limit_per_query,
+        coordinator,
+        batch_index=selected_batch,
+        max_municipalities=allowed_attempts,
+        limit_per_query=limit_per_query,
     )
-    stats["query_budget"] = budget
-    stats["queries_attempted"] = provider.calls_made
-    stats["queries_remaining"] = max(0, budget - provider.calls_made)
+    stats["query_budget"] = tavily_budget
+    stats["queries_attempted"] = tavily_provider.calls_made
+    stats["queries_remaining"] = max(0, tavily_budget - tavily_provider.calls_made)
     stats["municipality_attempts_limit"] = allowed_attempts
+    stats["provider_usage"] = search_engine.provider_usage
+
+    if stats.get("paused_due_to_quota"):
+        status = "paused_due_to_provider_limits"
+    elif stats["failed"]:
+        status = "completed_with_errors"
+    else:
+        status = "completed"
+
     return {
-        "status": "completed_with_errors" if stats["failed"] else "completed",
-        "registration": registration, "batch_index": selected_batch,
+        "status": status,
+        "registration": registration,
+        "batch_index": selected_batch,
         "batch_progress": get_batch_progress(selected_batch),
-        "query_budget": budget, "worker": stats,
+        "query_budget": tavily_budget,
+        "provider_usage": search_engine.provider_usage,
+        "worker": stats,
     }
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Registro nacional e coleta municipal limitada do Robô 2.")
+    parser = argparse.ArgumentParser(
+        description="Registro nacional e coleta municipal limitada do Robô 2."
+    )
     operations = parser.add_mutually_exclusive_group(required=True)
-    operations.add_argument("--register-all", action="store_true",
-                            help="Registra explicitamente o catálogo completo; não pesquisa.")
-    operations.add_argument("--run-next", action="store_true",
-                            help="Pesquisa o primeiro lote pendente.")
+    operations.add_argument(
+        "--register-all",
+        action="store_true",
+        help="Registra explicitamente o catálogo completo; não pesquisa.",
+    )
+    operations.add_argument(
+        "--run-next",
+        action="store_true",
+        help="Pesquisa o primeiro lote pendente.",
+    )
     parser.add_argument("--max-municipalities", type=int, default=DEFAULT_RUN_MUNICIPALITIES)
     parser.add_argument("--max-queries", type=int, default=DEFAULT_MAX_QUERIES)
     parser.add_argument("--limit-per-query", type=int, default=DEFAULT_RESULTS_PER_QUERY)
     args = parser.parse_args()
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
 
     if os.getenv("PUBLISHING_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}:
         parser.error("PUBLISHING_ENABLED deve permanecer false.")
@@ -166,15 +232,17 @@ def main() -> int:
             parser.error(str(exc))
         if not 1 <= args.limit_per_query <= 10:
             parser.error("limit-per-query deve ficar entre 1 e 10.")
-        if not os.getenv("TAVILY_API_KEY", "").strip():
-            parser.error("TAVILY_API_KEY não configurada.")
+        if not _provider_keys_configured():
+            parser.error(
+                "Configure ao menos uma chave: TAVILY_API_KEY, EXA_API_KEY ou FIRECRAWL_API_KEY."
+            )
     if not os.getenv("DATABASE_URL", "").strip():
         parser.error("DATABASE_URL não configurada; operação exige o banco do Robô 2.")
 
     init_db()
     init_municipality_scheduler()
     if args.register_all:
-        print("REGISTRO NACIONAL — SEM CHAMADAS AO TAVILY")
+        print("REGISTRO NACIONAL — SEM CHAMADAS AOS BUSCADORES")
         print(register_all_municipalities())
         return 0
     try:
