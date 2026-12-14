@@ -213,3 +213,21 @@ def test_only_current_pdf_with_records_ends_official_source_retry():
             "panel_reference_date_status": "stale",
         }
     })
+
+
+def test_http_403_is_reported_as_unavailable_not_no_pdf_or_zero_vacancies():
+    class AccessError(RuntimeError):
+        code = "HTTP_403"
+
+    enriched = enrich_official_pdf_result(
+        _result(),
+        "Caxias do Sul", "RS",
+        html_fetcher=lambda *a, **k: (_ for _ in ()).throw(AccessError("forbidden")),
+        pdf_reader=lambda *a, **k: (_ for _ in ()).throw(AssertionError("PDF não deveria ser baixado sem URL")),
+    )
+    diagnostic = enriched["pdf_panel_reader"]
+    assert diagnostic["status"] == "official_page_unavailable"
+    assert diagnostic["html_error"] == "HTTP_403"
+    assert "official_html_error:HTTP_403" in diagnostic["stages"]
+    assert "extraction_status" not in diagnostic
+    assert enriched["pdf_vacancy_records"] == []
