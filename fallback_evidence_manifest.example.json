@@ -1,0 +1,19 @@
+{
+  "schema_version": "1.0",
+  "source_robot": "robo1",
+  "destination_robot": "robo2",
+  "municipality": "Caxias do Sul",
+  "state": "RS",
+  "ibge_code": "4305108",
+  "original_source_url": "https://gcpstorage.caxias.rs.gov.br/documents/2026/12/48c205d5-1e56-423d-af7f-198515b59797.pdf",
+  "source_page_url": "https://caxias.rs.gov.br/servicos/desenvolvimento-economico/vagas-de-emprego-fgtas-sine",
+  "source_publication_date": null,
+  "retrieved_at": "2026-12-14T10:00:00-03:00",
+  "retrieval_path": "tailscale_exit_node_br",
+  "retrieval_status": "downloaded",
+  "file_name": "painel-caxias-2026-12-14.pdf",
+  "content_type": "application/pdf",
+  "file_size_bytes": 123456,
+  "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "notes": "Exemplo ilustrativo: substituir tamanho, hash e horário pelos valores reais do arquivo obtido."
+}
