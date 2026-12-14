@@ -30,6 +30,13 @@ REQUIRED_FIELDS = {
 }
 ALLOWED_FIELDS = REQUIRED_FIELDS | {"notes", "source_page_url", "source_publication_date"}
 
+# O manifesto registra o caminho realmente usado pelo operador.
+# Não significa que o Robô 2 tenha comprovado retroativamente o IP de origem.
+ALLOWED_RETRIEVAL_PATHS = {
+    "tailscale_exit_node_br",
+    "direct_brazilian_mobile_ip",
+}
+
 
 def _official_https_url(value: str) -> bool:
     try:
@@ -69,8 +76,8 @@ def validate_and_extract(manifest_path: Path, pdf_path: Path, *, today: date | N
         return _fail("unsupported_schema_version")
     if manifest.get("source_robot") != "robo1" or manifest.get("destination_robot") != "robo2":
         return _fail("invalid_robot_direction")
-    if manifest.get("retrieval_path") != "tailscale_exit_node_br":
-        return _fail("retrieval_path_must_be_brazil_tailscale")
+    if manifest.get("retrieval_path") not in ALLOWED_RETRIEVAL_PATHS:
+        return _fail("unsupported_retrieval_path")
     if manifest.get("retrieval_status") != "downloaded":
         return _fail("source_not_downloaded")
     if not isinstance(manifest.get("municipality"), str) or not manifest["municipality"].strip():
