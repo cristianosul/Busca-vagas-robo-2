@@ -448,3 +448,79 @@ def test_fetch_job_pdf_rejects_html_disguised_as_pdf(monkeypatch):
     with pytest.raises(fetcher.JobPageFetchError) as error:
         fetcher.fetch_job_pdf("https://sedepe.pe.gov.br/quadro.pdf")
     assert error.value.code == "invalid_pdf"
+
+
+def test_fetch_job_pdf_accepts_explicit_specialized_limit(monkeypatch):
+    class FakeClient:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    seen = {}
+    monkeypatch.setattr(fetcher.httpx, "Client", lambda **_kwargs: FakeClient())
+    monkeypatch.setattr(fetcher, "_check_url", lambda url: __import__("urllib.parse").parse.urlsplit(url))
+    monkeypatch.setattr(fetcher, "_robots_allows", lambda *_args: (True, 1.0))
+
+    def fake_request(*_args, **kwargs):
+        seen["max_bytes"] = kwargs["max_bytes"]
+        return 200, {"content-type": "application/pdf"}, b"%PDF-1.4 test", "https://sedepe.pe.gov.br/quadro.pdf"
+
+    monkeypatch.setattr(fetcher, "_request_once", fake_request)
+    fetched = fetcher.fetch_job_pdf("https://sedepe.pe.gov.br/quadro.pdf", max_bytes=15_000_000)
+    assert fetched.content.startswith(b"%PDF-")
+    assert seen["max_bytes"] == 15_000_000
+
+
+def test_fetch_job_pdf_distinguishes_http_403_and_429(monkeypatch):
+    class FakeClient:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    monkeypatch.setattr(fetcher.httpx, "Client", lambda **_kwargs: FakeClient())
+    monkeypatch.setattr(fetcher, "_check_url", lambda url: __import__("urllib.parse").parse.urlsplit(url))
+    monkeypatch.setattr(fetcher, "_robots_allows", lambda *_args: (True, 1.0))
+
+    for status in (403, 429):
+        monkeypatch.setattr(
+            fetcher, "_request_once",
+            lambda *_args, _status=status, **_kwargs: (
+                _status, {}, b"", "https://sedepe.pe.gov.br/quadro.pdf"
+            ),
+        )
+        with pytest.raises(fetcher.JobPageFetchError) as error:
+            fetcher.fetch_job_pdf("https://sedepe.pe.gov.br/quadro.pdf")
+        assert error.value.code == f"http_{status}"
+
+
+def test_fetch_job_pdf_rejects_invalid_explicit_limit():
+    with pytest.raises(fetcher.JobPageFetchError) as error:
+        fetcher.fetch_job_pdf("https://sedepe.pe.gov.br/quadro.pdf", max_bytes=20_000_000)
+    assert error.value.code == "invalid_size_limit"
+
+
+def test_fetch_job_page_distinguishes_http_403_and_429(monkeypatch):
+    class FakeClient:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    monkeypatch.setattr(fetcher.httpx, "Client", lambda **_kwargs: FakeClient())
+    monkeypatch.setattr(fetcher, "_check_url", lambda url: __import__("urllib.parse").parse.urlsplit(url))
+    monkeypatch.setattr(fetcher, "_robots_allows", lambda *_args: (True, 1.0))
+    for status in (403, 429):
+        monkeypatch.setattr(
+            fetcher, "_request_once",
+            lambda *_args, _status=status, **_kwargs: (
+                _status, {}, b"", "https://sedepe.pe.gov.br/vagas"
+            ),
+        )
+        with pytest.raises(fetcher.JobPageFetchError) as error:
+            fetcher.fetch_job_page("https://sedepe.pe.gov.br/vagas")
+        assert error.value.code == f"http_{status}"
