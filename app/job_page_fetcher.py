@@ -36,6 +36,7 @@ REQUEST_TIMEOUT_SECONDS = 10.0
 MAX_TOTAL_SECONDS = 30.0
 MAX_HTML_BYTES = 1_000_000
 MAX_PDF_BYTES = 8_000_000
+MAX_SECURE_RESPONSE_BYTES = 15_000_000
 MAX_ROBOTS_BYTES = 256_000
 MAX_REDIRECTS = 5
 MAX_URL_LENGTH = 2048
@@ -347,6 +348,8 @@ def _fetch_html(
     client: httpx.Client,
     requested_url: str,
     deadline: float,
+    *,
+    max_bytes: int = MAX_HTML_BYTES,
 ) -> tuple[str, str, int, str, tuple[str, ...]]:
     current_url = requested_url
     redirects: list[str] = []
@@ -367,7 +370,7 @@ def _fetch_html(
             client,
             current_url,
             deadline,
-            max_bytes=MAX_HTML_BYTES,
+            max_bytes=max_bytes,
             minimum_interval=crawl_interval,
         )
 
@@ -392,7 +395,7 @@ def _fetch_html(
         if status < 200 or status >= 300:
             raise JobPageFetchError(
                 f"A página retornou HTTP {status}.",
-                code="http_status",
+                code=f"http_{status}" if status in (403, 429) else "http_status",
             )
 
         content_type = headers.get("content-type", "").lower()
@@ -421,13 +424,16 @@ def _fetch_html(
     raise JobPageFetchError("Não foi possível obter a página.", code="fetch_error")
 
 
-def fetch_job_page(url: str) -> FetchedJobPage:
-    """Obtém uma página de vaga pública via HTTPS, respeitando robots.txt.
+def fetch_job_page(
+    url: str, *, max_bytes: int = MAX_HTML_BYTES
+) -> FetchedJobPage:
+    """Obtém HTML público respeitando HTTPS, DNS, robots.txt e limite explícito.
 
-    A função não interpreta o HTML, não grava dados e não executa candidaturas.
-    Redirecionamentos para outros domínios são permitidos somente após validar
-    HTTPS, DNS público e robots.txt do domínio de destino.
+    O limite pode ser aumentado por leitores especializados, sem duplicar a
+    camada de segurança de rede. O teto absoluto continua em 15 MB.
     """
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or not 1 <= max_bytes <= MAX_SECURE_RESPONSE_BYTES:
+        raise JobPageFetchError("Limite de resposta inválido.", code="invalid_size_limit")
     _check_url(url)
     deadline = monotonic() + MAX_TOTAL_SECONDS
     headers = {
@@ -449,6 +455,7 @@ def fetch_job_page(url: str) -> FetchedJobPage:
                 client,
                 url,
                 deadline,
+                max_bytes=max_bytes,
             )
     except JobPageFetchError:
         raise
@@ -470,13 +477,16 @@ def fetch_job_page(url: str) -> FetchedJobPage:
     )
 
 
-def fetch_job_pdf(url: str) -> FetchedJobPDF:
-    """Obtém PDF público pesquisável respeitando HTTPS, DNS, robots e limites.
+def fetch_job_pdf(
+    url: str, *, max_bytes: int = MAX_PDF_BYTES
+) -> FetchedJobPDF:
+    """Obtém PDF público com validação HTTPS, DNS, robots e limite explícito.
 
-    A função não executa OCR. PDFs protegidos, grandes ou servidos como outros
-    tipos de conteúdo são recusados. Redirecionamentos são revalidados em cada
-    domínio, assim como no leitor HTML.
+    O leitor especializado de painéis pode usar até 15 MB, preservando os
+    mesmos controles de DNS/IP, redirects e robots.txt do leitor comum.
     """
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or not 1 <= max_bytes <= MAX_SECURE_RESPONSE_BYTES:
+        raise JobPageFetchError("Limite de resposta inválido.", code="invalid_size_limit")
     _check_url(url)
     deadline = monotonic() + MAX_TOTAL_SECONDS
     headers = {
@@ -511,7 +521,7 @@ def fetch_job_pdf(url: str) -> FetchedJobPDF:
                     client,
                     current_url,
                     deadline,
-                    max_bytes=MAX_PDF_BYTES,
+                    max_bytes=max_bytes,
                     minimum_interval=crawl_interval,
                 )
                 if status in REDIRECT_STATUSES:
@@ -534,7 +544,7 @@ def fetch_job_pdf(url: str) -> FetchedJobPDF:
                 if status < 200 or status >= 300:
                     raise JobPageFetchError(
                         f"O documento retornou HTTP {status}.",
-                        code="http_status",
+                        code=f"http_{status}" if status in (403, 429) else "http_status",
                     )
                 content_type = response_headers.get("content-type", "").lower()
                 if content_type and not any(
