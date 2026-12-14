@@ -1,4 +1,4 @@
-name: Piloto municipal controlado — Robô 2 (somente leitura)
+name: Piloto municipal controlado — Robô 2 (somente leitura, filtros reforçados)
 
 on:
   workflow_dispatch:
@@ -50,5 +50,5 @@ jobs:
           test "$EXA_MAX_CALLS_PER_RUN" = "15"
           test "$FIRECRAWL_MAX_CALLS_PER_RUN" = "15"
 
-      - name: Executar piloto municipal somente leitura
-        run: python -m app.municipality_pilot
+      - name: Executar piloto municipal protegido (somente leitura)
+        run: python -m app.municipality_pilot_guarded
