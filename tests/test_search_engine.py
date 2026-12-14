@@ -124,7 +124,6 @@ def test_tavily_provider_uses_expected_request_and_parses_results(monkeypatch):
     monkeypatch.setattr(search.httpx, "Client", FakeClient)
     provider = search.TavilySearchProvider(api_key=" chave ")
     results = provider.search("  vagas   remotas  ", limit=2)
-
     assert captured["url"] == search.TAVILY_ENDPOINT
     assert captured["client"] == {
         "timeout": search.TAVILY_TIMEOUT,
@@ -145,7 +144,10 @@ def test_tavily_provider_reads_api_key_from_environment(monkeypatch):
     assert search.TavilySearchProvider().api_key == "chave-env"
 
 
-@pytest.mark.parametrize("query,limit", [(None, 1), ("ab", 1), ("x" * 301, 1), ("vagas", 0), ("vagas", 21), ("vagas", True)])
+@pytest.mark.parametrize(
+    "query,limit",
+    [(None, 1), ("ab", 1), ("x" * 301, 1), ("vagas", 0), ("vagas", 21), ("vagas", True)],
+)
 def test_tavily_provider_validates_query_and_limit_before_network(query, limit):
     provider = search.TavilySearchProvider(api_key="teste")
     with pytest.raises(ValueError):
@@ -215,12 +217,7 @@ def test_tavily_provider_maps_network_errors(monkeypatch, exception, expected):
 
 @pytest.mark.parametrize(
     "payload",
-    [
-        ValueError("json inválido"),
-        [],
-        {},
-        {"results": {}},
-    ],
+    [ValueError("json inválido"), [], {}, {"results": {}}],
 )
 def test_tavily_provider_rejects_invalid_response_payload(monkeypatch, payload):
     def json_response():
@@ -246,6 +243,104 @@ def test_tavily_provider_rejects_invalid_response_payload(monkeypatch, payload):
         search.TavilySearchProvider(api_key="teste").search("vagas", limit=1)
 
 
+def test_exa_provider_sends_lite_request_and_parses_highlights(monkeypatch):
+    captured = {}
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            captured["client"] = kwargs
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def post(self, url, *, headers, json):
+            captured.update(url=url, headers=headers, json=json)
+            return SimpleNamespace(
+                status_code=200,
+                json=lambda: {
+                    "results": [{
+                        "title": "Vagas de emprego",
+                        "url": "https://empresa.example/carreiras",
+                        "highlights": ["Vagas abertas em Caxias do Sul."],
+                    }]
+                },
+            )
+
+    monkeypatch.setattr(search.httpx, "Client", FakeClient)
+    provider = search.ExaSearchProvider(api_key="exa-secret", max_calls=2)
+    results = provider.search("vagas em Caxias do Sul", limit=3)
+    assert captured["url"] == search.EXA_ENDPOINT
+    assert captured["headers"]["x-api-key"] == "exa-secret"
+    assert captured["json"]["type"] == "lite"
+    assert captured["json"]["numResults"] == 3
+    assert results[0].provider == "exa"
+    assert "Caxias do Sul" in results[0].snippet
+    assert provider.calls_made == 1
+
+
+def test_firecrawl_provider_uses_web_source_and_parses_v2_response(monkeypatch):
+    captured = {}
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def post(self, url, *, headers, json):
+            captured.update(url=url, headers=headers, json=json)
+            return SimpleNamespace(
+                status_code=200,
+                json=lambda: {
+                    "data": {
+                        "web": [{
+                            "title": "Trabalhe conosco",
+                            "url": "https://empresa.example/jobs",
+                            "description": "Página oficial de carreiras.",
+                        }]
+                    }
+                },
+            )
+
+    monkeypatch.setattr(search.httpx, "Client", FakeClient)
+    provider = search.FirecrawlSearchProvider(api_key="firecrawl-secret", max_calls=2)
+    results = provider.search("vagas em Recife", limit=15)
+    assert captured["url"] == search.FIRECRAWL_ENDPOINT
+    assert captured["headers"]["Authorization"] == "Bearer firecrawl-secret"
+    assert captured["json"]["sources"] == [{"type": "web"}]
+    assert captured["json"]["limit"] == search.FIRECRAWL_MAX_RESULTS
+    assert results[0].provider == "firecrawl"
+    assert results[0].snippet == "Página oficial de carreiras."
+
+
+def test_fallback_providers_classify_credit_status_as_quota(monkeypatch):
+    class FakeClient:
+        def __init__(self, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def post(self, *args, **kwargs):
+            return SimpleNamespace(status_code=402)
+
+    monkeypatch.setattr(search.httpx, "Client", FakeClient)
+    with pytest.raises(search.SearchQuotaExhausted):
+        search.ExaSearchProvider(api_key="key").search("vagas", limit=1)
+    with pytest.raises(search.SearchQuotaExhausted):
+        search.FirecrawlSearchProvider(api_key="key").search("vagas", limit=1)
+
+
 def test_search_engine_normalizes_query_deduplicates_and_limits_results():
     first = FakeProvider("primeiro", [make_result("https://empresa.example/jobs")])
     second = FakeProvider(
@@ -269,12 +364,33 @@ def test_search_engine_falls_back_after_provider_error():
     assert succeeding.calls == [("vagas", 3)]
 
 
-def test_search_engine_raises_when_all_providers_fail():
+def test_search_engine_falls_back_after_quota_exhaustion_and_remembers_provider():
+    exhausted = FakeProvider(
+        "tavily",
+        error=search.SearchQuotaExhausted("cota esgotada"),
+    )
+    alternative = FakeProvider(
+        "exa",
+        [make_result(provider="exa")],
+    )
+    engine = search.SearchEngine([exhausted, alternative])
+    results = engine.search("vagas")
+    assert results[0].provider == "exa"
+    assert exhausted.calls == [("vagas", 10)]
+    assert alternative.calls == [("vagas", 10)]
+
+    results_again = engine.search("vagas em Caxias")
+    assert results_again[0].provider == "exa"
+    assert exhausted.calls == [("vagas", 10)]
+    assert len(alternative.calls) == 2
+
+
+def test_search_engine_raises_unavailable_when_all_providers_fail():
     providers = [
         FakeProvider("um", error=search.SearchProviderError("falha 1")),
         FakeProvider("dois", error=search.SearchProviderError("falha 2")),
     ]
-    with pytest.raises(search.SearchProviderError, match="Todos os provedores"):
+    with pytest.raises(search.SearchProvidersUnavailable, match="SEARCH_PROVIDERS_UNAVAILABLE"):
         search.SearchEngine(providers).search("vagas")
 
 
@@ -324,8 +440,7 @@ def test_build_company_queries_rejects_invalid_company_name(name):
         search.build_company_queries(name)
 
 
-@pytest.mark.parametrize("status", [429, 432])
-def test_tavily_quota_errors_are_terminal(monkeypatch, status):
+def test_tavily_quota_errors_are_detected_by_provider(monkeypatch):
     class FakeClient:
         def __init__(self, **kwargs):
             pass
@@ -337,30 +452,45 @@ def test_tavily_quota_errors_are_terminal(monkeypatch, status):
             return False
 
         def post(self, *args, **kwargs):
-            return SimpleNamespace(status_code=status)
+            return SimpleNamespace(status_code=429)
 
     monkeypatch.setattr(search.httpx, "Client", FakeClient)
-
-    provider = search.TavilySearchProvider(api_key="teste")
-
     with pytest.raises(search.SearchQuotaExhausted):
-        provider.search("vagas", limit=1)
+        search.TavilySearchProvider(api_key="teste").search("vagas", limit=1)
 
 
-def test_search_engine_does_not_fallback_after_quota_exhaustion():
-    exhausted = FakeProvider(
-        "tavily",
-        error=search.SearchQuotaExhausted("cota esgotada"),
-    )
-    alternative = FakeProvider(
-        "alternativo",
-        [make_result(provider="alternativo")],
-    )
+def test_search_engine_auto_adds_alternatives_only_when_secrets_exist(monkeypatch):
+    monkeypatch.setenv("EXA_API_KEY", "exa-test")
+    monkeypatch.setenv("FIRECRAWL_API_KEY", "firecrawl-test")
+    engine = search.SearchEngine([search.TavilySearchProvider(api_key="tavily-test")])
+    assert [provider.name for provider in engine.providers] == ["tavily", "exa", "firecrawl"]
 
-    engine = search.SearchEngine([exhausted, alternative])
 
-    with pytest.raises(search.SearchQuotaExhausted):
-        engine.search("vagas")
+def test_search_engine_does_not_add_unconfigured_alternatives(monkeypatch):
+    monkeypatch.delenv("EXA_API_KEY", raising=False)
+    monkeypatch.delenv("FIRECRAWL_API_KEY", raising=False)
+    engine = search.SearchEngine([search.TavilySearchProvider(api_key="tavily-test")])
+    assert [provider.name for provider in engine.providers] == ["tavily"]
 
-    assert exhausted.calls == [("vagas", 10)]
-    assert alternative.calls == []
+
+def test_fallback_provider_enforces_its_own_call_budget(monkeypatch):
+    provider = search.ExaSearchProvider(api_key="exa-test", max_calls=1)
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def post(self, *args, **kwargs):
+            return SimpleNamespace(status_code=200, json=lambda: {"results": []})
+
+    monkeypatch.setattr(search.httpx, "Client", FakeClient)
+    assert provider.search("vagas em Caxias", limit=1) == []
+    with pytest.raises(search.SearchQuotaExhausted, match="Teto de chamadas Exa"):
+        provider.search("vagas em Recife", limit=1)
+    assert provider.calls_made == 1
