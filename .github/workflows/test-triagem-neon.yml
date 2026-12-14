@@ -1,4 +1,4 @@
-name: Testar triagem do Robo 2 no Neon
+name: Testar triagem — PostgreSQL temporário
 
 on:
   workflow_dispatch:
@@ -6,13 +6,34 @@ on:
 permissions:
   contents: read
 
-jobs:
-  test-triage:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
+concurrency:
+  group: robo2-postgres-triagem-temporario
+  cancel-in-progress: false
 
+jobs:
+  triage-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: busca_vagas_test
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d busca_vagas_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/busca_vagas_test
+      PUBLISHING_ENABLED: "false"
+      PYTHONUNBUFFERED: "1"
     steps:
-      - name: Baixar repositorio
+      - name: Baixar repositório
         uses: actions/checkout@v7
 
       - name: Configurar Python
@@ -20,19 +41,22 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Instalar dependencias
+      - name: Instalar dependências
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          python -m pip install -r requirements.txt
 
-      - name: Executar teste de triagem no Neon
-        env:
-          DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+      - name: Confirmar alvo local e descartável
         run: |
-          if [ -z "$DATABASE_URL" ]; then
-            echo "::error::Configure o segredo NEON_DATABASE_URL nas configuracoes do GitHub."
-            exit 1
-          fi
+          python - <<'PY'
+          import os
+          from urllib.parse import urlparse
 
-          python test_triagem_neon.py
-          
+          parsed = urlparse(os.environ["DATABASE_URL"])
+          if parsed.hostname not in {"localhost", "127.0.0.1"} or parsed.path.lstrip("/") != "busca_vagas_test":
+              raise SystemExit("Bloqueado: o teste não está apontando para o PostgreSQL temporário.")
+          print("Banco temporário confirmado; nenhum Neon será acessado.")
+          PY
+
+      - name: Testar pontuação, revisão, aprovação e limpeza de candidatas fictícias
+        run: python test_triagem_neon.py
