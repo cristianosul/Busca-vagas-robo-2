@@ -175,12 +175,17 @@ def run_next_batch(
         batch_index=selected_batch,
         max_municipalities=allowed_attempts,
         limit_per_query=limit_per_query,
+    )    provider_usage = search_engine.provider_usage
+    provider_calls = sum(
+        item["calls_made"] for item in provider_usage.values()
     )
-    stats["query_budget"] = tavily_budget
-    stats["queries_attempted"] = tavily_provider.calls_made
-    stats["queries_remaining"] = max(0, tavily_budget - tavily_provider.calls_made)
+
+    stats["query_budget"] = query_budget
+    stats["queries_attempted"] = provider_calls
+    stats["queries_remaining"] = max(0, query_budget - provider_calls)
+    stats["provider_call_budget_per_provider"] = query_budget
     stats["municipality_attempts_limit"] = allowed_attempts
-    stats["provider_usage"] = search_engine.provider_usage
+    stats["provider_usage"] = provider_usage
 
     if stats.get("paused_due_to_quota"):
         status = "paused_due_to_provider_limits"
@@ -194,8 +199,8 @@ def run_next_batch(
         "registration": registration,
         "batch_index": selected_batch,
         "batch_progress": get_batch_progress(selected_batch),
-        "query_budget": tavily_budget,
-        "provider_usage": search_engine.provider_usage,
+        "query_budget": query_budget,
+        "provider_usage": provider_usage,
         "worker": stats,
     }
 
