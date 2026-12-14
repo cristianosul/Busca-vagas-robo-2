@@ -23,7 +23,7 @@ on:
           - "20"
         default: "5"
       max_queries:
-        description: Teto rígido de chamadas Tavily (2 a 40, número par)
+        description: Teto de chamadas por provedor nesta execução (2 a 40, número par)
         required: true
         type: choice
         options:
@@ -51,6 +51,8 @@ jobs:
     timeout-minutes: 30
     env:
       TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
+      EXA_API_KEY: ${{ secrets.EXA_API_KEY }}
+      FIRECRAWL_API_KEY: ${{ secrets.FIRECRAWL_API_KEY }}
       PUBLISHING_ENABLED: "false"
       PYTHONUNBUFFERED: "1"
 
@@ -68,11 +70,14 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Validar configuração de publicação e Tavily
+      - name: Validar configuração de publicação e buscadores
         run: |
           test "$PUBLISHING_ENABLED" = "false"
           if [ "${{ inputs.operation }}" != "register_all" ]; then
-            test -n "$TAVILY_API_KEY" || (echo "TAVILY_API_KEY não configurada" && exit 1)
+            if [ -z "$TAVILY_API_KEY" ] && [ -z "$EXA_API_KEY" ] && [ -z "$FIRECRAWL_API_KEY" ]; then
+              echo "Configure ao menos um segredo: TAVILY_API_KEY, EXA_API_KEY ou FIRECRAWL_API_KEY"
+              exit 1
+            fi
           fi
 
       - name: Validar banco somente para operações persistidas
@@ -82,10 +87,12 @@ jobs:
         run: |
           test -n "$DATABASE_URL" || (echo "DATABASE_URL não configurada" && exit 1)
 
-      - name: Piloto de cinco regiões — teto de 15 chamadas
+      - name: Piloto de cinco regiões — somente leitura
         if: ${{ inputs.operation == 'pilot' }}
         env:
           TAVILY_MAX_CALLS_PER_RUN: "15"
+          EXA_MAX_CALLS_PER_RUN: "15"
+          FIRECRAWL_MAX_CALLS_PER_RUN: "15"
         run: python -m app.municipality_pilot
 
       - name: Registrar os 5.571 municípios — operação explícita
@@ -94,10 +101,12 @@ jobs:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
         run: python -m app.national_collection --register-all
 
-      - name: Pesquisar próximo lote — limite explícito de consultas
+      - name: Pesquisar próximo lote — tetos separados por provedor
         if: ${{ inputs.operation == 'run_next' }}
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          EXA_MAX_CALLS_PER_RUN: ${{ inputs.max_queries }}
+          FIRECRAWL_MAX_CALLS_PER_RUN: ${{ inputs.max_queries }}
         run: |
           python -m app.national_collection \
             --run-next \
