@@ -1,12 +1,16 @@
+from datetime import date
+
 import httpx
 
 from app.pilot_pdf_panel import (
+    _get_limited_bytes,
+    _is_official_https_url,
+    assess_panel_reference_date,
     extract_gov_pdf_links,
     extract_panel_reference_date,
     extract_panel_vacancy_records,
     fetch_official_html,
     read_official_panel_pdf,
-    _is_official_https_url,
 )
 
 
@@ -25,12 +29,22 @@ def test_pdf_link_extractor_rejects_non_government_hosts():
 def test_panel_reference_date_is_not_the_page_publication_date():
     assert extract_panel_reference_date("14/12/2026 (Segunda-feira)\nFGTAS/SINE oferece vagas.") == "2026-12-14"
     assert extract_panel_reference_date("Vagas de Emprego para 14 de dezembro de 2026.") == "2026-12-14"
+    assert extract_panel_reference_date(
+        "A FGTAS/SINE oferece 166 vagas para o dia\n14/12/2026."
+    ) == "2026-12-14"
 
 
-def test_records_are_separated_and_other_city_is_not_assumed_local():
+def test_panel_date_is_checked_for_current_stale_and_future_values():
+    assert assess_panel_reference_date("2026-12-14", today=date(2026, 12, 14)) == ("current", 0)
+    assert assess_panel_reference_date("2026-12-01", today=date(2026, 12, 14)) == ("stale", 13)
+    assert assess_panel_reference_date("2026-12-20", today=date(2026, 12, 14)) == ("future", -6)
+    assert assess_panel_reference_date(None, today=date(2026, 12, 14)) == ("unknown", None)
+
+
+def test_records_inherit_explicit_city_from_panel_header_but_not_other_city():
     text = (
         "14/12/2026 (Segunda-feira)\n"
-        "FGTAS/SINE de Caxias do Sul - RS oferece vagas.\n"
+        "A FGTAS/SINE de Caxias do Sul - RS oferece 166 vagas para o dia 14/12/2026.\n"
         "9374268 - AÇOUGUEIRO - OBRIGATÓRIO: ENSINO FUNDAMENTAL. EXPERIÊNCIA COMPROVADA.\n"
         "9374324 - AUXILIAR DE PRODUÇÃO - TRABALHAR EM GARIBALDI. SALÁRIO R$ 2.100,00.\n"
     )
@@ -41,8 +55,11 @@ def test_records_are_separated_and_other_city_is_not_assumed_local():
     assert len(records) == 2
     assert records[0]["code"] == "9374268"
     assert records[0]["title"] == "AÇOUGUEIRO"
-    assert records[0]["municipality_status"] == "not_confirmed"
+    assert records[0]["municipality_status"] == "confirmed_for_municipality"
+    assert records[0]["location_inherited_from_panel_header"] is True
+    assert "municipality_inherited_from_explicit_panel_header" in records[0]["flags"]
     assert records[1]["municipality_status"] == "other_location_named"
+    assert records[1]["other_municipality_named"] == "GARIBALDI"
     assert records[0]["panel_reference_date"] == "2026-12-14"
     assert records[0]["source_publication_date"] == "2026-12-11"
     assert records[0]["job_publication_date"] is None
@@ -50,8 +67,16 @@ def test_records_are_separated_and_other_city_is_not_assumed_local():
     assert records[0]["application_url"] is None
 
 
+def test_without_locality_in_header_record_remains_unconfirmed():
+    records = extract_panel_vacancy_records(
+        "14/12/2026\n9374268 - AÇOUGUEIRO - OBRIGATÓRIO ENSINO FUNDAMENTAL.",
+        "Caxias do Sul", "RS", "https://gcpstorage.caxias.rs.gov.br/painel.pdf",
+    )
+    assert len(records) == 1
+    assert records[0]["municipality_status"] == "not_confirmed"
 
-def test_html_fallback_is_bounded_and_does_not_follow_redirects():
+
+def test_html_fallback_is_bounded_and_does_not_follow_redirects_implicitly():
     calls = []
 
     def handler(request):
@@ -64,11 +89,45 @@ def test_html_fallback_is_bounded_and_does_not_follow_redirects():
 
     transport = httpx.MockTransport(handler)
     factory = lambda **kwargs: httpx.Client(transport=transport, **kwargs)
-    html = fetch_official_html(
-        "https://caxias.rs.gov.br/vagas", client_factory=factory
-    )
+    html = fetch_official_html("https://caxias.rs.gov.br/vagas", client_factory=factory)
     assert 'href="/painel.pdf"' in html
     assert calls == ["caxias.rs.gov.br"]
+
+
+def test_official_download_follows_limited_redirect_inside_gov_br():
+    calls = []
+
+    def handler(request):
+        calls.append(str(request.url))
+        if request.url.host == "caxias.rs.gov.br":
+            return httpx.Response(
+                302,
+                headers={"location": "https://gcpstorage.caxias.rs.gov.br/painel.pdf"},
+            )
+        return httpx.Response(200, content=b"%PDF-1.4 mock")
+
+    transport = httpx.MockTransport(handler)
+    factory = lambda **kwargs: httpx.Client(transport=transport, **kwargs)
+    result = _get_limited_bytes(
+        "https://caxias.rs.gov.br/painel.pdf", max_bytes=1000, client_factory=factory
+    )
+    assert result["status"] == "fetched"
+    assert result["redirects_followed"] == 1
+    assert result["final_url"] == "https://gcpstorage.caxias.rs.gov.br/painel.pdf"
+    assert len(calls) == 2
+
+
+def test_official_download_rejects_redirect_outside_gov_br():
+    def handler(request):
+        return httpx.Response(302, headers={"location": "https://example.com/painel.pdf"})
+
+    transport = httpx.MockTransport(handler)
+    factory = lambda **kwargs: httpx.Client(transport=transport, **kwargs)
+    result = _get_limited_bytes(
+        "https://caxias.rs.gov.br/painel.pdf", max_bytes=1000, client_factory=factory
+    )
+    assert result["status"] == "rejected_redirect"
+    assert result["error"] == "redirect_to_non_official_host"
 
 
 def test_pdf_reader_rejects_non_official_hosts_without_network():
@@ -88,6 +147,7 @@ def test_pdf_reader_downloads_and_extracts_with_bounded_page_parser(monkeypatch)
         def extract_text(self):
             return (
                 "14/12/2026 (Segunda-feira)\n"
+                "A FGTAS/SINE de Caxias do Sul - RS oferece vagas para o dia 14/12/2026.\n"
                 "9374268 - AÇOUGUEIRO - OBRIGATÓRIO: ENSINO FUNDAMENTAL."
             )
 
@@ -110,11 +170,14 @@ def test_pdf_reader_downloads_and_extracts_with_bounded_page_parser(monkeypatch)
     result = read_official_panel_pdf(
         "https://gcpstorage.caxias.rs.gov.br/painel.pdf",
         "Caxias do Sul", "RS", source_publication_date="2026-12-11",
-        client_factory=factory,
+        client_factory=factory, today=date(2026, 12, 14),
     )
     assert result["status"] == "fetched"
+    assert result["extraction_status"] == "fetched_with_records"
     assert result["parser"] == "pypdf"
     assert result["panel_reference_date"] == "2026-12-14"
+    assert result["panel_reference_date_status"] == "current"
     assert result["source_publication_date"] == "2026-12-11"
     assert result["vacancy_records_count"] == 1
+    assert result["records"][0]["municipality_status"] == "confirmed_for_municipality"
     assert result["records"][0]["decision"] == "review"
