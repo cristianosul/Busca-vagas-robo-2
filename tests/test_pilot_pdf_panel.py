@@ -1,7 +1,9 @@
 from datetime import date
+from types import SimpleNamespace
 
-import httpx
+import pytest
 
+from app import job_page_fetcher
 from app.pilot_pdf_panel import (
     _get_limited_bytes,
     _is_official_https_url,
@@ -76,67 +78,90 @@ def test_without_locality_in_header_record_remains_unconfirmed():
     assert records[0]["municipality_status"] == "not_confirmed"
 
 
-def test_html_fallback_is_bounded_and_does_not_follow_redirects_implicitly():
+def test_html_fallback_uses_shared_secure_fetcher_and_preserves_two_mb_limit(monkeypatch):
     calls = []
 
-    def handler(request):
-        calls.append(request.url.host)
-        return httpx.Response(
-            200,
-            headers={"content-type": "text/html", "content-length": "44"},
-            content=b'<a href="/painel.pdf">Painel PDF</a>',
+    def fake_fetch(url, *, max_bytes):
+        calls.append((url, max_bytes))
+        return SimpleNamespace(
+            html='<a href="/painel.pdf">Painel PDF</a>',
+            final_url=url,
+            redirects=(),
         )
 
-    transport = httpx.MockTransport(handler)
-    factory = lambda **kwargs: httpx.Client(transport=transport, **kwargs)
-    html = fetch_official_html("https://caxias.rs.gov.br/vagas", client_factory=factory)
+    monkeypatch.setattr(job_page_fetcher, "fetch_job_page", fake_fetch)
+    html = fetch_official_html("https://caxias.rs.gov.br/vagas")
     assert 'href="/painel.pdf"' in html
-    assert calls == ["caxias.rs.gov.br"]
+    assert calls == [("https://caxias.rs.gov.br/vagas", 2_000_000)]
 
 
-def test_official_download_follows_limited_redirect_inside_gov_br():
+def test_pdf_reader_uses_shared_secure_fetcher_with_original_fifteen_mb_limit(monkeypatch):
+    class FakePage:
+        def extract_text(self):
+            return (
+                "14/12/2026 (Segunda-feira)\n"
+                "A FGTAS/SINE de Caxias do Sul - RS oferece vagas para o dia 14/12/2026.\n"
+                "9374268 - AÇOUGUEIRO - OBRIGATÓRIO: ENSINO FUNDAMENTAL."
+            )
+
+    class FakeReader:
+        def __init__(self, stream, strict=False):
+            self.pages = [FakePage()]
+
+    monkeypatch.setattr("pypdf.PdfReader", FakeReader)
     calls = []
 
-    def handler(request):
-        calls.append(str(request.url))
-        if request.url.host == "caxias.rs.gov.br":
-            return httpx.Response(
-                302,
-                headers={"location": "https://gcpstorage.caxias.rs.gov.br/painel.pdf"},
-            )
-        return httpx.Response(200, content=b"%PDF-1.4 mock")
+    def fake_fetch(url, *, max_bytes):
+        calls.append((url, max_bytes))
+        return SimpleNamespace(
+            content=b"%PDF-1.4 test fixture",
+            final_url=url,
+            redirects=(),
+        )
 
-    transport = httpx.MockTransport(handler)
-    factory = lambda **kwargs: httpx.Client(transport=transport, **kwargs)
-    result = _get_limited_bytes(
-        "https://caxias.rs.gov.br/painel.pdf", max_bytes=1000, client_factory=factory
+    monkeypatch.setattr(job_page_fetcher, "fetch_job_pdf", fake_fetch)
+    result = read_official_panel_pdf(
+        "https://gcpstorage.caxias.rs.gov.br/painel.pdf",
+        "Caxias do Sul", "RS", source_publication_date="2026-12-11",
+        today=date(2026, 12, 14),
     )
+    assert calls == [("https://gcpstorage.caxias.rs.gov.br/painel.pdf", 15_000_000)]
     assert result["status"] == "fetched"
-    assert result["redirects_followed"] == 1
-    assert result["final_url"] == "https://gcpstorage.caxias.rs.gov.br/painel.pdf"
-    assert len(calls) == 2
+    assert result["extraction_status"] == "fetched_with_records"
+    assert result["parser"] == "pypdf"
+    assert result["panel_reference_date"] == "2026-12-14"
+    assert result["panel_reference_date_status"] == "current"
+    assert result["source_publication_date"] == "2026-12-11"
+    assert result["vacancy_records_count"] == 1
+    assert result["records"][0]["municipality_status"] == "confirmed_for_municipality"
+    assert result["records"][0]["decision"] == "review"
 
 
-def test_official_download_rejects_redirect_outside_gov_br():
-    def handler(request):
-        return httpx.Response(302, headers={"location": "https://example.com/painel.pdf"})
+def test_html_fetch_preserves_http_403_diagnostic(monkeypatch):
+    def forbidden(*args, **kwargs):
+        raise job_page_fetcher.JobPageFetchError("forbidden", code="http_403")
 
-    transport = httpx.MockTransport(handler)
-    factory = lambda **kwargs: httpx.Client(transport=transport, **kwargs)
-    result = _get_limited_bytes(
-        "https://caxias.rs.gov.br/painel.pdf", max_bytes=1000, client_factory=factory
+    monkeypatch.setattr(job_page_fetcher, "fetch_job_page", forbidden)
+    with pytest.raises(job_page_fetcher.JobPageFetchError) as error:
+        fetch_official_html("https://caxias.rs.gov.br/vagas")
+    assert error.value.code == "HTTP_403"
+
+
+def test_pdf_reader_preserves_http_429_diagnostic(monkeypatch):
+    def limited(*args, **kwargs):
+        raise job_page_fetcher.JobPageFetchError("rate limited", code="http_429")
+
+    monkeypatch.setattr(job_page_fetcher, "fetch_job_pdf", limited)
+    result = read_official_panel_pdf(
+        "https://gcpstorage.caxias.rs.gov.br/painel.pdf", "Caxias do Sul", "RS"
     )
-    assert result["status"] == "rejected_redirect"
-    assert result["error"] == "redirect_to_non_official_host"
-
+    assert result["status"] == "unavailable"
+    assert result["error"] == "HTTP_429"
+    assert result["records"] == []
 
 def test_pdf_reader_rejects_non_official_hosts_without_network():
-    def forbidden_factory(**kwargs):
-        raise AssertionError("A rede não deveria ser chamada para host não oficial")
-
     result = read_official_panel_pdf(
         "https://example.com/painel.pdf", "Caxias do Sul", "RS",
-        client_factory=forbidden_factory,
     )
     assert result["status"] == "rejected_url"
     assert result["error"] == "non_official_host"
@@ -156,21 +181,17 @@ def test_pdf_reader_downloads_and_extracts_with_bounded_page_parser(monkeypatch)
             self.pages = [FakePage()]
 
     monkeypatch.setattr("pypdf.PdfReader", FakeReader)
-
-    def handler(request):
-        assert request.url.host == "gcpstorage.caxias.rs.gov.br"
-        return httpx.Response(
-            200,
-            headers={"content-type": "application/pdf"},
-            content=b"%PDF-1.4 test fixture",
-        )
-
-    transport = httpx.MockTransport(handler)
-    factory = lambda **kwargs: httpx.Client(transport=transport, **kwargs)
+    monkeypatch.setattr(
+        job_page_fetcher,
+        "fetch_job_pdf",
+        lambda url, *, max_bytes: SimpleNamespace(
+            content=b"%PDF-1.4 test fixture", final_url=url, redirects=()
+        ),
+    )
     result = read_official_panel_pdf(
         "https://gcpstorage.caxias.rs.gov.br/painel.pdf",
         "Caxias do Sul", "RS", source_publication_date="2026-12-11",
-        client_factory=factory, today=date(2026, 12, 14),
+        today=date(2026, 12, 14),
     )
     assert result["status"] == "fetched"
     assert result["extraction_status"] == "fetched_with_records"
@@ -181,3 +202,4 @@ def test_pdf_reader_downloads_and_extracts_with_bounded_page_parser(monkeypatch)
     assert result["vacancy_records_count"] == 1
     assert result["records"][0]["municipality_status"] == "confirmed_for_municipality"
     assert result["records"][0]["decision"] == "review"
+
