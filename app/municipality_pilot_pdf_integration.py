@@ -165,8 +165,8 @@ def enrich_official_pdf_result(
         else:
             stages.append("official_html_empty")
     except Exception as exc:
-        html_error = type(exc).__name__
-        stages.append("official_html_error")
+        html_error = getattr(exc, "code", type(exc).__name__)
+        stages.append(f"official_html_error:{html_error}")
 
     # A ordem é deliberada: HTML oficial atual, documentos do scraper,
     # Markdown e, por último, URLs simples do texto indexado.
@@ -217,7 +217,7 @@ def enrich_official_pdf_result(
             unique_urls.append(candidate)
 
     if not unique_urls:
-        if original_status != "fetched" and not raw_html:
+        if html_error or (original_status != "fetched" and not raw_html):
             status = "official_page_unavailable"
         else:
             status = "no_official_pdf_link"
@@ -256,12 +256,12 @@ def enrich_official_pdf_result(
     panel_date_status = parsed.get("panel_reference_date_status")
     if panel_date_status is None and parsed.get("panel_reference_date"):
         panel_date_status = "date_present_not_assessed"
-    extraction_status = parsed.get("extraction_status") or (
-        "fetched_with_records" if records else "fetched_zero_records"
-    )
+    extraction_status = parsed.get("extraction_status")
+    if extraction_status is None and parsed.get("status") == "fetched":
+        extraction_status = "fetched_with_records" if records else "fetched_zero_records"
     diagnostic = _diagnostic(
         parsed.get("status", "unknown"),
-        extraction_status=extraction_status,
+        **({"extraction_status": extraction_status} if extraction_status else {}),
         url=pdf_url,
         error=parsed.get("error"),
         parser=parsed.get("parser"),
