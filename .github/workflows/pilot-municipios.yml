@@ -50,5 +50,5 @@ jobs:
           test "$EXA_MAX_CALLS_PER_RUN" = "15"
           test "$FIRECRAWL_MAX_CALLS_PER_RUN" = "25"
 
-      - name: Executar piloto protegido com leitura de PDF oficial (somente leitura)
-        run: python -m app.municipality_pilot_pdf_integration
+      - name: Executar piloto protegido com resgate PDF de Caxias (somente leitura)
+        run: python -m app.municipality_pilot_pdf_rescue_v2
