@@ -12,12 +12,16 @@ concurrency:
 
 jobs:
   pilot:
-    name: Pesquisar 5 municípios (máximo 15 chamadas Tavily)
+    name: Pesquisar 5 municípios (até 15 consultas por provedor)
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     env:
       TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
+      EXA_API_KEY: ${{ secrets.EXA_API_KEY }}
+      FIRECRAWL_API_KEY: ${{ secrets.FIRECRAWL_API_KEY }}
       TAVILY_MAX_CALLS_PER_RUN: "15"
+      EXA_MAX_CALLS_PER_RUN: "15"
+      FIRECRAWL_MAX_CALLS_PER_RUN: "15"
       PUBLISHING_ENABLED: "false"
       PYTHONUNBUFFERED: "1"
 
@@ -37,9 +41,14 @@ jobs:
 
       - name: Validar configuração sem exibir segredos
         run: |
-          test -n "$TAVILY_API_KEY" || (echo "TAVILY_API_KEY não configurada" && exit 1)
+          if [ -z "$TAVILY_API_KEY" ] && [ -z "$EXA_API_KEY" ] && [ -z "$FIRECRAWL_API_KEY" ]; then
+            echo "Configure ao menos um segredo de buscador."
+            exit 1
+          fi
           test "$PUBLISHING_ENABLED" = "false"
           test "$TAVILY_MAX_CALLS_PER_RUN" = "15"
+          test "$EXA_MAX_CALLS_PER_RUN" = "15"
+          test "$FIRECRAWL_MAX_CALLS_PER_RUN" = "15"
 
       - name: Executar piloto municipal somente leitura
         run: python -m app.municipality_pilot
