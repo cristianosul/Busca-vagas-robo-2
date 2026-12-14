@@ -11,7 +11,6 @@ import re
 from html import unescape
 from urllib.parse import urljoin, urlsplit, urldefrag
 
-import httpx
 
 MAX_HTML_BYTES = 2_000_000
 MAX_PDF_BYTES = 15_000_000
@@ -149,109 +148,64 @@ def extract_gov_pdf_links(
     return result
 
 
-def _get_limited_bytes(
-    url: str, *, max_bytes: int, timeout: float = 20.0, client_factory=None
-) -> dict:
-    """Baixa conteúdo .gov.br com limites de tamanho e redirecionamento seguro."""
+def _get_limited_bytes(url: str, *, max_bytes: int, is_pdf: bool | None = None) -> dict:
+    """Obtém HTML/PDF oficial pela camada segura compartilhada do projeto.
+
+    A função mantém o formato de retorno histórico do piloto, mas não realiza
+    mais requisições HTTP próprias: DNS/IP público, robots.txt, redirects,
+    timeout e limites são aplicados por app.job_page_fetcher.
+    """
     if not _is_official_https_url(url):
         return {
             "status": "rejected_url", "content": b"", "error": "non_official_host",
             "final_url": None, "redirects_followed": 0,
         }
-    factory = client_factory or httpx.Client
-    current_url = url
-    redirects_followed = 0
+
+    from app.job_page_fetcher import JobPageFetchError, fetch_job_page, fetch_job_pdf
+
     try:
-        with factory(timeout=timeout, follow_redirects=False, trust_env=False) as client:
-            for redirect_number in range(MAX_REDIRECTS + 1):
-                with client.stream(
-                    "GET", current_url,
-                    headers={"User-Agent": USER_AGENT, "Accept": "*/*"},
-                ) as response:
-                    status = getattr(response, "status_code", 0)
-                    if status in {301, 302, 303, 307, 308}:
-                        location = (getattr(response, "headers", {}) or {}).get("location")
-                        if not location:
-                            return {
-                                "status": "unavailable", "content": b"",
-                                "error": "redirect_without_location",
-                                "final_url": current_url,
-                                "redirects_followed": redirects_followed,
-                            }
-                        if redirect_number >= MAX_REDIRECTS:
-                            return {
-                                "status": "unavailable", "content": b"",
-                                "error": "redirect_limit",
-                                "final_url": current_url,
-                                "redirects_followed": redirects_followed,
-                            }
-                        target = _normalise_url(current_url, location)
-                        if not target or not _is_official_https_url(target):
-                            return {
-                                "status": "rejected_redirect", "content": b"",
-                                "error": "redirect_to_non_official_host",
-                                "final_url": current_url,
-                                "redirects_followed": redirects_followed,
-                            }
-                        current_url = target
-                        redirects_followed += 1
-                        continue
-
-                    if status != 200:
-                        return {
-                            "status": "unavailable", "content": b"",
-                            "error": f"HTTP_{status}", "final_url": current_url,
-                            "redirects_followed": redirects_followed,
-                        }
-                    headers = getattr(response, "headers", {}) or {}
-                    length = headers.get("content-length")
-                    if length:
-                        try:
-                            if int(length) > max_bytes:
-                                return {
-                                    "status": "too_large", "content": b"",
-                                    "error": "content_length_limit", "final_url": current_url,
-                                    "redirects_followed": redirects_followed,
-                                }
-                        except (TypeError, ValueError):
-                            pass
-                    body = bytearray()
-                    for chunk in response.iter_bytes():
-                        body.extend(chunk)
-                        if len(body) > max_bytes:
-                            return {
-                                "status": "too_large", "content": b"",
-                                "error": "stream_size_limit", "final_url": current_url,
-                                "redirects_followed": redirects_followed,
-                            }
-                    return {
-                        "status": "fetched", "content": bytes(body), "error": None,
-                        "final_url": current_url,
-                        "redirects_followed": redirects_followed,
-                    }
-    except httpx.TimeoutException:
+        use_pdf_reader = is_pdf if is_pdf is not None else urlsplit(url).path.casefold().endswith(".pdf")
+        if use_pdf_reader:
+            fetched = fetch_job_pdf(url, max_bytes=max_bytes)
+            content = fetched.content
+            final_url = fetched.final_url
+            redirects = fetched.redirects
+        else:
+            fetched = fetch_job_page(url, max_bytes=max_bytes)
+            content = fetched.html.encode("utf-8")
+            final_url = fetched.final_url
+            redirects = fetched.redirects
         return {
-            "status": "unavailable", "content": b"", "error": "timeout",
-            "final_url": current_url, "redirects_followed": redirects_followed,
+            "status": "fetched", "content": content, "error": None,
+            "final_url": final_url, "redirects_followed": len(redirects),
+            "robots_checked": True,
         }
-    except Exception:
+    except JobPageFetchError as exc:
+        error = f"HTTP_{exc.code[5:]}" if exc.code.startswith("http_") else exc.code
+        status = "too_large" if exc.code == "response_too_large" else "unavailable"
         return {
-            "status": "unavailable", "content": b"", "error": "request_error",
-            "final_url": current_url, "redirects_followed": redirects_followed,
+            "status": status, "content": b"", "error": error,
+            "final_url": None, "redirects_followed": 0,
+            "robots_checked": exc.code != "unsafe_url",
         }
-    return {
-        "status": "unavailable", "content": b"", "error": "request_error",
-        "final_url": current_url, "redirects_followed": redirects_followed,
-    }
 
 
-def fetch_official_html(url: str, *, timeout: float = 20.0, client_factory=None) -> str:
-    """Busca HTML .gov.br limitado, com redirecionamentos apenas para .gov.br."""
-    response = _get_limited_bytes(
-        url, max_bytes=MAX_HTML_BYTES, timeout=timeout, client_factory=client_factory
-    )
+def fetch_official_html(url: str, *, timeout: float = 20.0) -> str:
+    """Busca HTML oficial com validação DNS/IP público e robots.txt.
+
+    Falhas são lançadas como JobPageFetchError para que o piloto preserve o
+    diagnóstico (HTTP_403, HTTP_429, timeout, DNS, robots.txt etc.).
+    """
+    from app.job_page_fetcher import JobPageFetchError
+
+    response = _get_limited_bytes(url, max_bytes=MAX_HTML_BYTES)
+    if response.get("status") != "fetched":
+        raise JobPageFetchError(
+            f"Falha ao ler HTML oficial: {response.get('error') or response.get('status')}",
+            code=response.get("error") or "official_html_unavailable",
+        )
     body = response.get("content") or b""
-    if response.get("status") != "fetched" or not body or body.startswith(b"%PDF-"):
+    if not body or body.startswith(b"%PDF-"):
         return ""
     return body.decode("utf-8", errors="replace")
 
@@ -489,7 +443,7 @@ def extract_panel_vacancy_records(
 def read_official_panel_pdf(
     url: str, municipality: str, state: str, *,
     source_publication_date: str | None = None, timeout: float = 20.0,
-    client_factory=None, today: date | None = None,
+    today: date | None = None,
 ) -> dict:
     """Baixa um PDF oficial limitado e devolve texto + registros em revisão."""
     if not _is_official_https_url(url):
@@ -497,10 +451,7 @@ def read_official_panel_pdf(
             "status": "rejected_url", "url": url,
             "error": "non_official_host", "records": [],
         }
-    fetched = _get_limited_bytes(
-        url, max_bytes=MAX_PDF_BYTES, timeout=timeout,
-        client_factory=client_factory,
-    )
+    fetched = _get_limited_bytes(url, max_bytes=MAX_PDF_BYTES, is_pdf=True)
     if fetched.get("status") != "fetched":
         return {
             "status": fetched.get("status", "unavailable"),
