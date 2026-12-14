@@ -20,7 +20,8 @@ from app.municipality_scheduler import (
 from app.national_discovery import UF_IBGE_CODES, NationalDiscoveryCoordinator
 from app.repository import init_db, save_discovery_result
 from app.discovery_quality import result_matches_municipality
-from app.search_engine import SearchEngine, SearchProvidersUnavailable, TavilySearchProvider
+from app.provider_fallback import build_configured_search_engine
+from app.search_engine import SearchProvidersUnavailable
 
 logger = logging.getLogger("municipality_worker")
 
@@ -338,9 +339,8 @@ def run_worker(
 
 
 def build_default_coordinator() -> NationalDiscoveryCoordinator:
-    """Cria o mecanismo Tavily → Exa → Firecrawl, conforme chaves disponíveis."""
-    search_engine = SearchEngine([TavilySearchProvider()])
-    return NationalDiscoveryCoordinator(search_engine)
+    """Cria o mecanismo Tavily → Exa → Firecrawl conforme as chaves disponíveis."""
+    return NationalDiscoveryCoordinator(build_configured_search_engine())
 
 
 def main():
