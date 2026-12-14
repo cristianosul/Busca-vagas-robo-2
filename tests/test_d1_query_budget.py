@@ -128,6 +128,8 @@ def test_run_next_registers_only_the_first_batch_needed(monkeypatch):
     states, registrations, _ = _prepare_lazy_scheduler(monkeypatch)
     worker_calls = []
 
+    monkeypatch.setenv("EXA_API_KEY", "test-key")
+    
     def fake_run_worker(coordinator, **kwargs):
         worker_calls.append((coordinator, kwargs))
         states[0]["pending"] -= kwargs["max_municipalities"]
@@ -152,6 +154,9 @@ def test_run_next_registers_only_the_first_batch_needed(monkeypatch):
 
 
 def test_run_next_does_not_skip_a_batch_with_active_reservations(monkeypatch):
+
+    monkeypatch.setenv("EXA_API_KEY", "test-key")
+    
     initial = {
         0: {
             "total": 60,
