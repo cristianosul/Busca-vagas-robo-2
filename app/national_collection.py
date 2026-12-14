@@ -166,8 +166,9 @@ def run_next_batch(
 
     allowed_attempts = min(max_municipalities, max_queries // 2)
     query_budget = allowed_attempts * 2
+    
     search_engine = build_configured_search_engine(
-    max_calls_per_provider=query_budget,
+        max_calls_per_provider=query_budget,
     )
     coordinator = NationalDiscoveryCoordinator(search_engine)
     stats = run_worker(
@@ -175,14 +176,20 @@ def run_next_batch(
         batch_index=selected_batch,
         max_municipalities=allowed_attempts,
         limit_per_query=limit_per_query,
-    )    provider_usage = search_engine.provider_usage
+    )
+
+    provider_usage = search_engine.provider_usage
     provider_calls = sum(
         item["calls_made"] for item in provider_usage.values()
+    )
+    provider_remaining = sum(
+        max(0, query_budget - item["calls_made"])
+        for item in provider_usage.values()
     )
 
     stats["query_budget"] = query_budget
     stats["queries_attempted"] = provider_calls
-    stats["queries_remaining"] = max(0, query_budget - provider_calls)
+    stats["queries_remaining"] = provider_remaining
     stats["provider_call_budget_per_provider"] = query_budget
     stats["municipality_attempts_limit"] = allowed_attempts
     stats["provider_usage"] = provider_usage
