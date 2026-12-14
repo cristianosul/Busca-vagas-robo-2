@@ -5,7 +5,7 @@ from datetime import date
 from app import manual_fallback_evidence as handoff
 
 
-def _fixture(tmp_path, monkeypatch):
+def _fixture(tmp_path, monkeypatch, retrieval_path="tailscale_exit_node_br"):
     pdf = b"%PDF-1.4 fixture bytes"
     pdf_path = tmp_path / "painel.pdf"
     pdf_path.write_bytes(pdf)
@@ -18,7 +18,7 @@ def _fixture(tmp_path, monkeypatch):
         "ibge_code": "4305108",
         "original_source_url": "https://gcpstorage.caxias.rs.gov.br/painel.pdf",
         "retrieved_at": "2026-12-14T10:00:00-03:00",
-        "retrieval_path": "tailscale_exit_node_br",
+        "retrieval_path": retrieval_path,
         "retrieval_status": "downloaded",
         "file_name": "painel.pdf",
         "content_type": "application/pdf",
@@ -53,6 +53,18 @@ def test_valid_handoff_extracts_review_only_without_persistence(tmp_path, monkey
     assert result["publication"] is False
 
 
+def test_accepts_direct_brazilian_mobile_retrieval(tmp_path, monkeypatch):
+    manifest_path, pdf_path, _ = _fixture(
+        tmp_path, monkeypatch, retrieval_path="direct_brazilian_mobile_ip"
+    )
+    result = handoff.validate_and_extract(manifest_path, pdf_path)
+    assert result["status"] == "validated_read_only"
+    assert result["retrieval_path"] == "direct_brazilian_mobile_ip"
+    assert result["persistence"] == "none"
+    assert result["database_access"] is False
+    assert result["queue_access"] is False
+
+
 def test_rejects_wrong_robot_direction(tmp_path, monkeypatch):
     manifest_path, pdf_path, manifest = _fixture(tmp_path, monkeypatch)
     manifest["destination_robot"] = "robo1"
@@ -78,12 +90,12 @@ def test_rejects_hash_mismatch(tmp_path, monkeypatch):
     assert result["reason"] == "sha256_mismatch"
 
 
-def test_rejects_wrong_retrieval_path(tmp_path, monkeypatch):
+def test_rejects_unsupported_retrieval_path(tmp_path, monkeypatch):
     manifest_path, pdf_path, manifest = _fixture(tmp_path, monkeypatch)
     manifest["retrieval_path"] = "direct_runner"
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     result = handoff.validate_and_extract(manifest_path, pdf_path)
-    assert result["reason"] == "retrieval_path_must_be_brazil_tailscale"
+    assert result["reason"] == "unsupported_retrieval_path"
 
 
 def test_rejects_pdf_name_mismatch(tmp_path, monkeypatch):
