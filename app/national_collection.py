@@ -23,7 +23,7 @@ from app.national_discovery import (
 from app.municipality_distribution import balance_municipalities
 from app.repository import init_db
 from app.municipality_worker import DEFAULT_STALE_AFTER_SECONDS, run_worker
-from app.search_engine import SearchEngine, TavilySearchProvider
+from app.provider_fallback import build_configured_search_engine
 
 MAX_RUN_MUNICIPALITIES = 20
 DEFAULT_RUN_MUNICIPALITIES = 5
@@ -165,9 +165,10 @@ def run_next_batch(
         }
 
     allowed_attempts = min(max_municipalities, max_queries // 2)
-    tavily_budget = allowed_attempts * 2
-    tavily_provider = TavilySearchProvider(max_calls=tavily_budget)
-    search_engine = SearchEngine([tavily_provider], fallback_max_calls=tavily_budget)
+    query_budget = allowed_attempts * 2
+    search_engine = build_configured_search_engine(
+    max_calls_per_provider=query_budget,
+    )
     coordinator = NationalDiscoveryCoordinator(search_engine)
     stats = run_worker(
         coordinator,
