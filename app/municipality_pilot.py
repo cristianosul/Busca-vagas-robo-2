@@ -1,7 +1,7 @@
 """Piloto municipal controlado do Busca Vagas — Robô 2.
 
-A execução é deliberadamente somente leitura. Faz até três consultas por
-município, com teto global de 15 chamadas Tavily:
+A execução é somente leitura. Faz até três consultas por município, com teto
+individual de 15 chamadas por provedor e fallback Tavily → Exa → Firecrawl:
 1) vagas e páginas de carreira com cidade/UF explícitas;
 2) grupos públicos do Facebook, usados apenas como sinal auxiliar;
 3) quando houver prévia recente/local, tenta localizar o permalink individual;
@@ -17,38 +17,25 @@ import re
 import sys
 from dataclasses import dataclass
 
-from app.search_engine import (
-    MAX_QUERY_LENGTH,
-    SearchEngine,
-    SearchProviderError,
-    SearchQuotaExhausted,
-    SearchResult,
-    TavilySearchProvider,
-    normalize_search_url,
-)
-
-from app.discovery_quality import (
-    assess_discovery,
-    result_matches_municipality,
-)
+from app.discovery_quality import assess_discovery, result_matches_municipality
 from app.facebook_group_previews import (
     assess_facebook_group_post_preview,
     extract_facebook_group_post_previews,
 )
 from app.national_discovery import load_brazilian_municipalities
+from app.provider_fallback import build_configured_search_engine
 from app.search_engine import (
     MAX_QUERY_LENGTH,
-    SearchEngine,
     SearchProviderError,
+    SearchProvidersUnavailable,
+    SearchQuotaExhausted,
     SearchResult,
-    TavilySearchProvider,
     normalize_search_url,
 )
 from app.social_discovery import (
     facebook_group_identifier,
     search_facebook_group_posts,
 )
-
 
 PILOT_MUNICIPALITY_CODES = (
     "1200401",  # Rio Branco/AC — Norte
@@ -98,10 +85,7 @@ class PilotMunicipalityReport:
 
 def pilot_stale_after_days(category):
     """Retorna a janela de atualidade conforme a categoria da descoberta."""
-    if (
-        isinstance(category, str)
-        and category.strip().lower().startswith("social:")
-    ):
+    if isinstance(category, str) and category.strip().lower().startswith("social:"):
         return SOCIAL_STALE_AFTER_DAYS
     return DEFAULT_STALE_AFTER_DAYS
 
@@ -129,7 +113,6 @@ def build_pilot_vacancy_query(municipality_name, state):
         raise ValueError("Nome de município inválido.")
     if not isinstance(state, str) or not re.fullmatch(r"[A-Za-z]{2}", state.strip()):
         raise ValueError("UF inválida.")
-
     query = (
         f'"{municipality_name.strip()}" "{state.strip().upper()}" '
         '("vaga de emprego" OR "vagas abertas" OR "estamos contratando" '
@@ -149,7 +132,6 @@ def build_pilot_social_group_query(municipality_name, state):
         raise ValueError("Nome de município inválido.")
     if not isinstance(state, str) or not re.fullmatch(r"[A-Za-z]{2}", state.strip()):
         raise ValueError("UF inválida.")
-
     query = (
         'site:facebook.com/groups/ '
         f'"{municipality_name.strip()}" "{state.strip().upper()}" '
@@ -167,7 +149,6 @@ def build_pilot_official_query(municipality_name, state):
         raise ValueError("Nome de município inválido.")
     if not isinstance(state, str) or not re.fullmatch(r"[A-Za-z]{2}", state.strip()):
         raise ValueError("UF inválida.")
-
     query = (
         f'"{municipality_name.strip()}" "{state.strip().upper()}" '
         '(SINE OR FGTAS OR "agência do trabalhador" '
@@ -181,14 +162,9 @@ def build_pilot_official_query(municipality_name, state):
 
 def classify_pilot_result(result, quality, municipality_name, state):
     """Classifica resultado por tipo, localidade e atualidade."""
-    location_confirmed = result_matches_municipality(
-        result,
-        municipality_name,
-        state,
-    )
+    location_confirmed = result_matches_municipality(result, municipality_name, state)
     if not location_confirmed:
         return "NÃO CONFIRMADA COMO VAGA MUNICIPAL", "unverified"
-
     date_status = quality.get("date_status")
     if date_status == "recent":
         return "MUNICIPAL CONFIRMADA — VAGA RECENTE (REVISÃO)", "current"
@@ -212,7 +188,9 @@ def _run_pilot_query(search_engine, query, category, municipality):
     matches = []
     try:
         results = search_engine.search(query, limit=RESULTS_PER_QUERY)
-    except SearchQuotaExhausted:
+    except (SearchQuotaExhausted, SearchProvidersUnavailable):
+        # Quando a cadeia inteira fica indisponível, o piloto deve parar; não
+        # deve transformar a falta de provedores numa falha comum de consulta.
         raise
     except SearchProviderError as exc:
         return (), (PilotQueryError(query=query, message=str(exc)),)
@@ -245,7 +223,6 @@ def collect_group_post_previews(matches, municipality_name, state):
         group_url = _value(group_result, "url")
         if facebook_group_identifier(group_url) is None:
             continue
-
         for preview in extract_facebook_group_post_previews(group_result):
             quality = assess_facebook_group_post_preview(
                 preview,
@@ -255,7 +232,6 @@ def collect_group_post_previews(matches, municipality_name, state):
             )
             if not quality["vacancy_signals"]:
                 continue
-
             unique_key = (
                 group_url,
                 preview.author.casefold(),
@@ -282,31 +258,19 @@ def _is_eligible_group_preview(quality):
     )
 
 
-def complementary_group_query_limit(
-    group_preview_records,
-    group_url,
-    post_context,
-):
-    """Define se a busca complementar no grupo pode ser executada.
-
-    Sem prévia de vaga, permite uma consulta genérica.
-    Com prévia de vaga, exige contexto individual válido.
-    """
+def complementary_group_query_limit(group_preview_records, group_url, post_context):
+    """Define se a busca complementar no grupo pode ser executada."""
     has_vacancy_preview = any(
         item.get("group_url") == group_url
         and (item.get("quality") or {}).get("vacancy_signals") is True
         for item in group_preview_records
     )
-
     if not has_vacancy_preview:
         return 1
-
     if not isinstance(post_context, dict):
         return 0
-
     author = post_context.get("author")
     text = post_context.get("text")
-
     if (
         isinstance(author, str)
         and author.strip()
@@ -314,7 +278,6 @@ def complementary_group_query_limit(
         and text.strip()
     ):
         return 1
-
     return 0
 
 
@@ -326,7 +289,6 @@ def select_relevant_group_urls(matches, municipality_name, state):
     """
     candidates = []
     seen = set()
-
     for position, match in enumerate(matches):
         if _value(match, "category") != "social:facebook":
             continue
@@ -335,7 +297,6 @@ def select_relevant_group_urls(matches, municipality_name, state):
         if facebook_group_identifier(group_url) is None or group_url in seen:
             continue
         seen.add(group_url)
-
         eligible = []
         for preview in extract_facebook_group_post_previews(result):
             quality = assess_facebook_group_post_preview(
@@ -346,10 +307,8 @@ def select_relevant_group_urls(matches, municipality_name, state):
             )
             if _is_eligible_group_preview(quality):
                 eligible.append(quality)
-
         if not eligible:
             continue
-
         recent_count = sum(item.get("date_status") == "recent" for item in eligible)
         latest_date = max(
             (item.get("publication_date") or "" for item in eligible),
@@ -357,7 +316,6 @@ def select_relevant_group_urls(matches, municipality_name, state):
         )
         score = (recent_count, len(eligible), latest_date, -position)
         candidates.append((score, group_url))
-
     if not candidates:
         return []
     candidates.sort(key=lambda item: item[0], reverse=True)
@@ -385,11 +343,8 @@ def select_group_post_context(group_preview_records, group_url):
             quality.get("publication_date") or "",
             preview,
         ))
-
     if not eligible:
         return None
-    # Prioriza data recente e, entre elas, a publicação mais nova.
-    # Prévias sem data comprovada ficam em segundo lugar.
     eligible.sort(key=lambda entry: entry[1], reverse=True)
     eligible.sort(key=lambda entry: entry[0])
     preview = eligible[0][2]
@@ -400,36 +355,16 @@ def search_municipality_pilot(search_engine, municipality):
     """Executa o plano adaptativo com no máximo três chamadas para a cidade."""
     core_query = build_pilot_vacancy_query(municipality.name, municipality.state)
     social_query = build_pilot_social_group_query(municipality.name, municipality.state)
-
     core_matches, core_errors = _run_pilot_query(
-        search_engine,
-        core_query,
-        f"municipality:{municipality.state}",
-        municipality,
+        search_engine, core_query, f"municipality:{municipality.state}", municipality
     )
     social_matches, social_errors = _run_pilot_query(
-        search_engine,
-        social_query,
-        "social:facebook",
-        municipality,
+        search_engine, social_query, "social:facebook", municipality
     )
-
-    previews = collect_group_post_previews(
-        social_matches,
-        municipality.name,
-        municipality.state,
-    )
-    group_urls = select_relevant_group_urls(
-        social_matches,
-        municipality.name,
-        municipality.state,
-    )
+    previews = collect_group_post_previews(social_matches, municipality.name, municipality.state)
+    group_urls = select_relevant_group_urls(social_matches, municipality.name, municipality.state)
     selected_group = group_urls[0] if group_urls else None
-    post_context = (
-        select_group_post_context(previews, selected_group)
-        if selected_group else None
-    )
-
+    post_context = select_group_post_context(previews, selected_group) if selected_group else None
     queries = [core_query, social_query]
     matches = list(core_matches) + list(social_matches)
     errors = list(core_errors) + list(social_errors)
@@ -445,6 +380,15 @@ def search_municipality_pilot(search_engine, municipality):
             max_group_queries=1,
             post_context=post_context,
         )
+        unavailable_errors = [
+            item.message
+            for item in social_report.errors
+            if SearchProvidersUnavailable.marker in item.message
+        ]
+        if unavailable_errors:
+            # O módulo social converte indisponibilidade em erro de consulta.
+            # Relevamos o marcador estável para encerrar o piloto imediatamente.
+            raise SearchProvidersUnavailable(unavailable_errors)
         queries.extend(social_report.queries)
         errors.extend(
             PilotQueryError(query=item.query, message=item.message)
@@ -465,10 +409,7 @@ def search_municipality_pilot(search_engine, municipality):
         )
     else:
         third_query_kind = "official_sources"
-        official_query = build_pilot_official_query(
-            municipality.name,
-            municipality.state,
-        )
+        official_query = build_pilot_official_query(municipality.name, municipality.state)
         official_matches, official_errors = _run_pilot_query(
             search_engine,
             official_query,
@@ -481,7 +422,6 @@ def search_municipality_pilot(search_engine, municipality):
 
     if len(queries) > MAX_QUERIES_PER_MUNICIPALITY:
         raise RuntimeError("O plano excedeu três consultas para um município.")
-
     return PilotMunicipalityReport(
         queries=tuple(queries),
         matches=tuple(matches),
@@ -512,8 +452,14 @@ def _group_preview_status(quality):
 
 
 def main() -> int:
-    if not os.getenv("TAVILY_API_KEY", "").strip():
-        print("ERRO: TAVILY_API_KEY não configurada.", file=sys.stderr)
+    if not any(
+        os.getenv(key, "").strip()
+        for key in ("TAVILY_API_KEY", "EXA_API_KEY", "FIRECRAWL_API_KEY")
+    ):
+        print(
+            "ERRO: configure ao menos uma chave: TAVILY_API_KEY, EXA_API_KEY ou FIRECRAWL_API_KEY.",
+            file=sys.stderr,
+        )
         return 2
     if os.getenv("PUBLISHING_ENABLED", "false").strip().lower() in {
         "1", "true", "yes", "on"
@@ -531,8 +477,12 @@ def main() -> int:
         )
         return 2
 
-    provider = TavilySearchProvider(max_calls=PILOT_MAX_CALLS)
-    search_engine = SearchEngine([provider])
+    # Todas as chaves disponíveis entram na cadeia de fallback. O limite é
+    # independente para cada provedor; chamadas posteriores só ocorrem quando
+    # o provedor anterior esgota a cota, falha ou devolve resposta vazia.
+    search_engine = build_configured_search_engine(
+        max_calls_per_provider=PILOT_MAX_CALLS,
+    )
 
     total_queries = 0
     total_matches = 0
@@ -553,7 +503,10 @@ def main() -> int:
     print("MODO: SOMENTE PESQUISA E RELATÓRIO; SEM ACESSO AO BANCO")
     print("Escopo: 5 municípios, até 3 consultas por município.")
     print("Estratégia: vagas/carreiras + grupos públicos + permalink ou fontes oficiais.")
-    print(f"Limite global: {PILOT_MAX_CALLS} chamadas Tavily.")
+    print(
+        f"Limite: até {PILOT_MAX_CALLS} chamadas por provedor "
+        "(Tavily → Exa → Firecrawl)."
+    )
     print(
         f"Atualidade: redes sociais até {SOCIAL_STALE_AFTER_DAYS} dias; "
         f"demais fontes até {DEFAULT_STALE_AFTER_DAYS} dias."
@@ -585,9 +538,15 @@ def main() -> int:
                 )
             )
             if report.selected_group_url:
-                print(f"  Grupo selecionado após validar posts locais recentes: {report.selected_group_url}")
+                print(
+                    "  Grupo selecionado após validar posts locais recentes: "
+                    f"{report.selected_group_url}"
+                )
             else:
-                print("  Grupo selecionado para busca complementar: nenhum (sem prévia local elegível)")
+                print(
+                    "  Grupo selecionado para busca complementar: nenhum "
+                    "(sem prévia local elegível)"
+                )
 
             for index, match in enumerate(report.matches, start=1):
                 payload = _result_payload(match.result)
@@ -676,9 +635,10 @@ def main() -> int:
                     "post_text": preview.text,
                     "quality_assessment": quality,
                 }
-                print("  POST EXTRAÍDO DO GRUPO: " + json.dumps(
-                    record, ensure_ascii=False
-                ))
+                print(
+                    "  POST EXTRAÍDO DO GRUPO: "
+                    + json.dumps(record, ensure_ascii=False)
+                )
 
             if report.errors:
                 total_errors += len(report.errors)
@@ -687,11 +647,14 @@ def main() -> int:
             else:
                 print("  Erros de consulta: 0")
 
-        except SearchQuotaExhausted as exc:
+        except (SearchQuotaExhausted, SearchProvidersUnavailable) as exc:
+            # O fallback só chega aqui quando nenhum provedor restante
+            # conseguiu atender. Interrompemos a execução inteira para não
+            # marcar municípios seguintes como falhas comuns.
             total_errors += 1
             print(
-                "  PILOTO INTERROMPIDO: limite ou cota do provedor "
-                f"atingido. {exc}",
+                "  PILOTO INTERROMPIDO: todos os provedores disponíveis "
+                f"falharam ou atingiram limite/cota. {exc}",
                 file=sys.stderr,
             )
             break
@@ -708,11 +671,21 @@ def main() -> int:
         "(Norte, Nordeste, Centro-Oeste, Sudeste e Sul)"
     )
     print(f"Consultas executadas: {total_queries}")
-    print(f"Chamadas HTTP Tavily contabilizadas: {provider.calls_made}")
+    print("Uso por provedor: " + json.dumps(
+        search_engine.provider_usage,
+        ensure_ascii=False,
+        sort_keys=True,
+    ))
     print(f"Resultados encontrados: {total_matches}")
     print(f"Pré-vagas extraídas de grupos públicos: {total_group_preview_posts}")
-    print(f"Pré-vagas recentes com cidade/UF consistentes, sem permalink: {total_group_preview_recent}")
-    print(f"Pré-vagas com data não comprovada, sem permalink: {total_group_preview_unknown}")
+    print(
+        "Pré-vagas recentes com cidade/UF consistentes, sem permalink: "
+        f"{total_group_preview_recent}"
+    )
+    print(
+        "Pré-vagas com data não comprovada, sem permalink: "
+        f"{total_group_preview_unknown}"
+    )
     print(f"Posts extraídos com data antiga: {total_group_preview_stale}")
     print(f"Posts extraídos com data futura inválida: {total_group_preview_future}")
     print(f"Posts sem confirmação estrita de localidade: {total_group_preview_unverified}")
