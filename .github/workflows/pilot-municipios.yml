@@ -1,4 +1,4 @@
-name: Piloto municipal controlado — Robô 2 (somente leitura, filtros reforçados)
+name: Piloto municipal controlado — Robô 2 (verificação de páginas, somente leitura)
 
 on:
   workflow_dispatch:
@@ -12,9 +12,9 @@ concurrency:
 
 jobs:
   pilot:
-    name: Pesquisar 5 municípios (até 15 consultas por provedor)
+    name: Pesquisar 5 municípios e conferir até 10 páginas originais
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 25
     env:
       TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
       EXA_API_KEY: ${{ secrets.EXA_API_KEY }}
@@ -50,5 +50,5 @@ jobs:
           test "$EXA_MAX_CALLS_PER_RUN" = "15"
           test "$FIRECRAWL_MAX_CALLS_PER_RUN" = "15"
 
-      - name: Executar piloto municipal protegido (somente leitura)
-        run: python -m app.municipality_pilot_guarded
+      - name: Executar piloto protegido com verificação original (somente leitura)
+        run: python -m app.municipality_pilot_verified
