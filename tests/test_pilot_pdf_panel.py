@@ -235,3 +235,30 @@ def test_other_location_rejects_job_descriptions_and_neighborhoods(description):
 
     assert _other_location(description) is None
     
+
+def test_city_state_evidence_matches_municipality_without_diacritics():
+    from app.pilot_pdf_panel import _city_state_evidence_text
+
+    evidence = _city_state_evidence_text(
+        "LOCAL DE TRABALHO EM CAMAQUA\nRS",
+        "Camaquã",
+        "RS",
+    )
+
+    assert evidence == "LOCAL DE TRABALHO EM CAMAQUA | RS"
+
+
+def test_accentless_variant_of_panel_municipality_is_not_other_city():
+    records = extract_panel_vacancy_records(
+        "Painel FGTAS CAMAQUA - RS\n"
+        "9374268 - AÇOUGUEIRO\n"
+        "LOCAL DE TRABALHO EM CAMAQUA",
+        "Camaquã",
+        "RS",
+        "https://fgtas.rs.gov.br/painel.pdf",
+    )
+
+    assert len(records) == 1
+    assert records[0]["municipality_status"] == "confirmed_for_municipality"
+    assert records[0]["location_inherited_from_panel_header"] is True
+    assert "different_work_municipality_explicitly_named" not in records[0]["flags"]
