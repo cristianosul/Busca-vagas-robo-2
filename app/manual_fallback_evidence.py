@@ -1,7 +1,7 @@
 """Valida evidência pública recebida manualmente do Robô 1 (sem acoplamento).
 
-Somente lê um manifesto e um PDF local. Não acessa rede, banco, filas ou APIs.
-Todos os registros extraídos permanecem em revisão humana.
+Somente lê um manifesto, a referência IBGE local e um PDF local. Não acessa
+rede, banco, filas ou APIs. Todos os registros extraídos permanecem em revisão.
 """
 from __future__ import annotations
 
@@ -9,7 +9,9 @@ import argparse
 import hashlib
 import json
 import re
+import unicodedata
 from datetime import date, datetime
+from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -30,12 +32,90 @@ REQUIRED_FIELDS = {
 }
 ALLOWED_FIELDS = REQUIRED_FIELDS | {"notes", "source_page_url", "source_publication_date"}
 
+# Código de UF utilizado pelo IBGE. A referência municipal versionada no
+# repositório contém codigo_uf; este mapa conecta o código à sigla do manifesto.
+STATE_IBGE_CODES = {
+    "RO": "11", "AC": "12", "AM": "13", "RR": "14", "PA": "15",
+    "AP": "16", "TO": "17", "MA": "21", "PI": "22", "CE": "23",
+    "RN": "24", "PB": "25", "PE": "26", "AL": "27", "SE": "28",
+    "BA": "29", "MG": "31", "ES": "32", "RJ": "33", "SP": "35",
+    "PR": "41", "SC": "42", "RS": "43", "MS": "50", "MT": "51",
+    "GO": "52", "DF": "53",
+}
+
 # O manifesto registra o caminho realmente usado pelo operador.
 # Não significa que o Robô 2 tenha comprovado retroativamente o IP de origem.
 ALLOWED_RETRIEVAL_PATHS = {
     "tailscale_exit_node_br",
     "direct_brazilian_mobile_ip",
 }
+
+
+def _normalise_municipality(value: str) -> str:
+    """Normaliza acentos, caixa e espaços para comparar com a referência IBGE."""
+    value = unicodedata.normalize("NFKD", str(value or ""))
+    value = "".join(char for char in value if not unicodedata.combining(char))
+    return re.sub(r"\s+", " ", value).strip().casefold()
+
+
+@lru_cache(maxsize=1)
+def _ibge_municipality_index() -> dict[str, tuple[str, str]] | None:
+    """Carrega código IBGE -> (nome normalizado, código da UF), sem rede.
+
+    Retorna None quando a referência local está ausente ou inválida, permitindo
+    distinguir uma falha de referência de um manifesto inconsistente.
+    """
+    path = Path(__file__).resolve().parents[1] / "data" / "ibge" / "municipios.json"
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return None
+
+    rows = payload.get("municipios", []) if isinstance(payload, dict) else payload
+    if not isinstance(rows, list):
+        return None
+
+    index: dict[str, tuple[str, str]] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        code = row.get("codigo_ibge")
+        name = row.get("municipio") or row.get("nome")
+        uf_code = row.get("codigo_uf")
+        if not isinstance(code, str) or not re.fullmatch(r"\d{7}", code):
+            continue
+        if not isinstance(name, str) or not name.strip():
+            continue
+        if isinstance(uf_code, int) and not isinstance(uf_code, bool):
+            uf_code = str(uf_code).zfill(2)
+        if not isinstance(uf_code, str) or not re.fullmatch(r"\d{2}", uf_code):
+            continue
+        index[code] = (_normalise_municipality(name), uf_code)
+
+    return index or None
+
+
+def _manifest_municipality_matches_ibge(municipality: str, state: str, ibge_code: str) -> bool | None:
+    """Confere nome, sigla estadual e código contra a lista IBGE versionada.
+
+    None significa que a referência local não pôde ser lida; False significa
+    que o trio do manifesto não corresponde a um registro oficial.
+    """
+    index = _ibge_municipality_index()
+    if index is None:
+        return None
+    expected_uf_code = STATE_IBGE_CODES.get(state)
+    if expected_uf_code is None:
+        return False
+    registered = index.get(ibge_code)
+    if registered is None:
+        return False
+    registered_name, registered_uf_code = registered
+    return (
+        registered_name == _normalise_municipality(municipality)
+        and registered_uf_code == expected_uf_code
+        and ibge_code[:2] == expected_uf_code
+    )
 
 
 def _official_https_url(value: str) -> bool:
@@ -87,6 +167,15 @@ def validate_and_extract(manifest_path: Path, pdf_path: Path, *, today: date | N
         return _fail("invalid_state")
     if not isinstance(manifest.get("ibge_code"), str) or not re.fullmatch(r"\d{7}", manifest["ibge_code"]):
         return _fail("invalid_ibge_code")
+
+    municipality_match = _manifest_municipality_matches_ibge(
+        manifest["municipality"], state, manifest["ibge_code"]
+    )
+    if municipality_match is None:
+        return _fail("ibge_reference_unavailable")
+    if not municipality_match:
+        return _fail("municipality_state_ibge_code_mismatch")
+
     if not _official_https_url(manifest.get("original_source_url", "")):
         return _fail("original_source_must_be_official_https_gov_br")
     if "source_page_url" in manifest and not _official_https_url(manifest["source_page_url"]):
