@@ -1,3 +1,4 @@
+
 from datetime import date
 from types import SimpleNamespace
 
@@ -159,6 +160,7 @@ def test_pdf_reader_preserves_http_429_diagnostic(monkeypatch):
     assert result["error"] == "HTTP_429"
     assert result["records"] == []
 
+
 def test_pdf_reader_rejects_non_official_hosts_without_network():
     result = read_official_panel_pdf(
         "https://example.com/painel.pdf", "Caxias do Sul", "RS",
@@ -203,3 +205,33 @@ def test_pdf_reader_downloads_and_extracts_with_bounded_page_parser(monkeypatch)
     assert result["records"][0]["municipality_status"] == "confirmed_for_municipality"
     assert result["records"][0]["decision"] == "review"
 
+
+@pytest.mark.parametrize(
+    ("description", "expected"),
+    [
+        ("LOCAL DE TRABALHO EM GARIBALDI", "GARIBALDI"),
+        ("TRABALHAR EM FLORES DA CUNHA", "FLORES DA CUNHA"),
+        ("VAGA NA CIDADE DE FARROUPILHA", "FARROUPILHA"),
+    ],
+)
+def test_other_location_accepts_only_ibge_municipalities(description, expected):
+    from app.pilot_pdf_panel import _other_location
+
+    assert _other_location(description) == expected
+
+
+@pytest.mark.parametrize(
+    "description",
+    [
+        "TRABALHAR EM ROTAS DE MÉDIA E LONGA DISTÂNCIA",
+        "TRABALHAR EM FRIGORÍFICO",
+        "TRABALHAR EM EQUIPE E DISPOSIÇÃO",
+        "TRABALHAR EM MONTE BÉRICO",
+        "TRABALHAR EM ANA RECH",
+    ],
+)
+def test_other_location_rejects_job_descriptions_and_neighborhoods(description):
+    from app.pilot_pdf_panel import _other_location
+
+    assert _other_location(description) is None
+    
