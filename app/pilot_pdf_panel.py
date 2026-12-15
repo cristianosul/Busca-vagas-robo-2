@@ -317,15 +317,24 @@ def extract_pdf_text(content: bytes) -> dict:
 
 
 def _city_state_evidence_text(block: str, municipality: str, state: str) -> str | None:
-    city = re.sub(r"\s+", " ", municipality or "").strip()
-    uf = (state or "").strip().upper()
+    """Localiza cidade e UF tolerando diferenças de caixa e acentuação."""
+    city = _normalise_city_name(municipality or "")
+    uf = _normalise_city_name(state or "")
     lines = [line.strip() for line in (block or "").splitlines() if line.strip()]
-    for index, line in enumerate(lines):
-        if city and re.search(rf"\b{re.escape(city)}\b", line, re.I):
+    if not city or not uf:
+        return None
+
+    normalized_lines = [_normalise_city_name(line) for line in lines]
+
+    for index, normalized_line in enumerate(normalized_lines):
+        if re.search(rf"(?<!\w){re.escape(city)}(?!\w)", normalized_line):
             context_lines = lines[max(0, index - 1):min(len(lines), index + 2)]
-            context = " | ".join(context_lines)
-            if re.search(rf"\b{re.escape(uf)}\b", context, re.I):
-                return context[:350]
+            normalized_context = " | ".join(
+                normalized_lines[max(0, index - 1):min(len(lines), index + 2)]
+            )
+            if re.search(rf"\b{re.escape(uf)}\b", normalized_context):
+                return " | ".join(context_lines)[:350]
+
     return None
 
 
@@ -408,7 +417,6 @@ def extract_panel_vacancy_records(
     if not matches:
         return []
     records, seen = [], set()
-    city_normalized = re.sub(r"\s+", " ", (municipality or "").casefold()).strip()
     panel_date = extract_panel_reference_date(text)
     header_evidence = _panel_header_evidence(text, municipality, state)
 
