@@ -262,3 +262,28 @@ def test_accentless_variant_of_panel_municipality_is_not_other_city():
     assert records[0]["municipality_status"] == "confirmed_for_municipality"
     assert records[0]["location_inherited_from_panel_header"] is True
     assert "different_work_municipality_explicitly_named" not in records[0]["flags"]
+
+
+def test_explicit_other_work_municipality_overrides_incidental_panel_city_reference():
+    text = (
+        "Painel FGTAS de Caxias do Sul - RS\n"
+        "9374324 - AUXILIAR DE PRODUÇÃO\n"
+        "LOCAL DE TRABALHO EM GARIBALDI\n"
+        "Referência administrativa do painel: Caxias do Sul - RS\n"
+    )
+
+    records = extract_panel_vacancy_records(
+        text,
+        "Caxias do Sul",
+        "RS",
+        "https://gcpstorage.caxias.rs.gov.br/painel.pdf",
+    )
+
+    assert len(records) == 1
+    assert records[0]["code"] == "9374324"
+    assert records[0]["municipality_status"] == "other_location_named"
+    assert records[0]["other_municipality_named"] == "GARIBALDI"
+    assert records[0]["location_inherited_from_panel_header"] is False
+    assert "different_work_municipality_explicitly_named" in records[0]["flags"]
+    assert records[0]["decision"] == "review"
+    
