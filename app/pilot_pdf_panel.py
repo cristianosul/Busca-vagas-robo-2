@@ -1,3 +1,4 @@
+
 """Leitura limitada de painéis oficiais de vagas em PDF (somente leitura).
 
 Este módulo não grava em banco, fila ou candidatos. Registros extraídos ficam
@@ -6,8 +7,12 @@ sempre em revisão até que as evidências individuais sejam confirmadas.
 from __future__ import annotations
 
 from datetime import date
+from functools import lru_cache
 from io import BytesIO
+import json
+from pathlib import Path
 import re
+import unicodedata
 from html import unescape
 from urllib.parse import urljoin, urlsplit, urldefrag
 
@@ -335,7 +340,44 @@ def _panel_header_evidence(text: str, municipality: str, state: str) -> str | No
     return _city_state_evidence_text(header, municipality, state)
 
 
+def _normalise_city_name(value: str) -> str:
+    """Normaliza acentos, caixa e espaços para comparar nomes oficiais."""
+    value = unicodedata.normalize("NFKD", str(value or ""))
+    value = "".join(char for char in value if not unicodedata.combining(char))
+    return re.sub(r"\s+", " ", value).strip().casefold()
+
+
+@lru_cache(maxsize=1)
+def _ibge_municipality_names() -> frozenset[str]:
+    """Carrega nomes da lista IBGE versionada no próprio repositório."""
+    path = Path(__file__).resolve().parents[1] / "data" / "ibge" / "municipios.json"
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return frozenset()
+
+    rows = payload.get("municipios", []) if isinstance(payload, dict) else payload
+    if not isinstance(rows, list):
+        return frozenset()
+
+    names = set()
+    for row in rows:
+        if isinstance(row, dict):
+            name = row.get("municipio") or row.get("nome")
+            if isinstance(name, str) and name.strip():
+                names.add(_normalise_city_name(name))
+        elif isinstance(row, str) and row.strip():
+            names.add(_normalise_city_name(row))
+    return frozenset(names)
+
+
 def _other_location(block: str) -> str | None:
+    """Retorna outra cidade somente quando o nome consta na lista oficial IBGE.
+
+    A expressão textual pode capturar descrições de função, bairros ou termos
+    genéricos. A validação exata contra a lista de municípios evita tratá-los
+    como cidades diferentes.
+    """
     other = re.search(
         r"\b(?:TRABALHAR|ATUAR|LOCAL\s+DE\s+TRABALHO|VAGA)\s+"
         r"(?:EM|NO\s+MUNIC[IÍ]PIO\s+DE|NA\s+CIDADE\s+DE)\s+"
@@ -344,7 +386,10 @@ def _other_location(block: str) -> str | None:
     )
     if not other:
         return None
-    return re.sub(r"\s+", " ", other.group(1)).strip()[:100] or None
+    candidate = re.sub(r"\s+", " ", other.group(1)).strip()[:100]
+    if _normalise_city_name(candidate) not in _ibge_municipality_names():
+        return None
+    return candidate
 
 
 def extract_panel_vacancy_records(
