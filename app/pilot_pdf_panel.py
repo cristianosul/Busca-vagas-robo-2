@@ -440,13 +440,19 @@ def extract_panel_vacancy_records(
 
         local_evidence = _city_state_evidence_text(block, municipality, state)
         other_city = _other_location(block)
-        if local_evidence:
-            municipality_status = "confirmed_for_municipality"
-            location_evidence = local_evidence
-            location_inherited = False
-        elif other_city and _normalise_city_name(other_city) != _normalise_city_name(municipality):
+        other_city_differs = (
+            other_city is not None
+            and _normalise_city_name(other_city) != _normalise_city_name(municipality)
+        )
+        # Uma indicação explícita de outro município como local de trabalho
+        # prevalece sobre menções incidentais à cidade do cabeçalho no texto.
+        if other_city_differs:
             municipality_status = "other_location_named"
             location_evidence = f"Local de trabalho indicado no registro: {other_city}"
+            location_inherited = False
+        elif local_evidence:
+            municipality_status = "confirmed_for_municipality"
+            location_evidence = local_evidence
             location_inherited = False
         elif header_evidence:
             municipality_status = "confirmed_for_municipality"
