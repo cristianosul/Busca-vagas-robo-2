@@ -39,6 +39,10 @@ def _fixture(tmp_path, monkeypatch, retrieval_path="tailscale_exit_node_br"):
     return manifest_path, pdf_path, manifest
 
 
+def _save_manifest(path, manifest):
+    path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+
+
 def test_valid_handoff_extracts_review_only_without_persistence(tmp_path, monkeypatch):
     manifest_path, pdf_path, _ = _fixture(tmp_path, monkeypatch)
     result = handoff.validate_and_extract(manifest_path, pdf_path, today=date(2026, 12, 14))
@@ -65,10 +69,59 @@ def test_accepts_direct_brazilian_mobile_retrieval(tmp_path, monkeypatch):
     assert result["queue_access"] is False
 
 
+def test_accepts_valid_non_caxias_municipality_manifest(tmp_path, monkeypatch):
+    manifest_path, pdf_path, manifest = _fixture(tmp_path, monkeypatch)
+    manifest.update({"municipality": "Camaquã", "state": "RS", "ibge_code": "4303509"})
+    _save_manifest(manifest_path, manifest)
+
+    result = handoff.validate_and_extract(manifest_path, pdf_path)
+
+    assert result["status"] == "validated_read_only"
+    assert result["municipality"] == "Camaquã"
+    assert result["state"] == "RS"
+    assert result["ibge_code"] == "4303509"
+    assert result["persistence"] == "none"
+
+
+def test_rejects_municipality_and_ibge_code_mismatch(tmp_path, monkeypatch):
+    manifest_path, pdf_path, manifest = _fixture(tmp_path, monkeypatch)
+    manifest["municipality"] = "Camaquã"
+    _save_manifest(manifest_path, manifest)
+
+    result = handoff.validate_and_extract(manifest_path, pdf_path)
+
+    assert result["status"] == "rejected"
+    assert result["reason"] == "municipality_state_ibge_code_mismatch"
+    assert result["records"] == []
+    assert result["persistence"] == "none"
+
+
+def test_rejects_state_and_ibge_code_mismatch(tmp_path, monkeypatch):
+    manifest_path, pdf_path, manifest = _fixture(tmp_path, monkeypatch)
+    manifest["state"] = "SC"
+    _save_manifest(manifest_path, manifest)
+
+    result = handoff.validate_and_extract(manifest_path, pdf_path)
+
+    assert result["status"] == "rejected"
+    assert result["reason"] == "municipality_state_ibge_code_mismatch"
+
+
+def test_rejects_unknown_ibge_code(tmp_path, monkeypatch):
+    manifest_path, pdf_path, manifest = _fixture(tmp_path, monkeypatch)
+    manifest["ibge_code"] = "9999999"
+    _save_manifest(manifest_path, manifest)
+
+    result = handoff.validate_and_extract(manifest_path, pdf_path)
+
+    assert result["status"] == "rejected"
+    assert result["reason"] == "municipality_state_ibge_code_mismatch"
+
+
 def test_rejects_wrong_robot_direction(tmp_path, monkeypatch):
     manifest_path, pdf_path, manifest = _fixture(tmp_path, monkeypatch)
     manifest["destination_robot"] = "robo1"
-    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    _save_manifest(manifest_path, manifest)
     result = handoff.validate_and_extract(manifest_path, pdf_path)
     assert result["status"] == "rejected"
     assert result["reason"] == "invalid_robot_direction"
@@ -77,7 +130,7 @@ def test_rejects_wrong_robot_direction(tmp_path, monkeypatch):
 def test_rejects_non_gov_source(tmp_path, monkeypatch):
     manifest_path, pdf_path, manifest = _fixture(tmp_path, monkeypatch)
     manifest["original_source_url"] = "https://example.com/painel.pdf"
-    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    _save_manifest(manifest_path, manifest)
     result = handoff.validate_and_extract(manifest_path, pdf_path)
     assert result["reason"] == "original_source_must_be_official_https_gov_br"
 
@@ -85,7 +138,7 @@ def test_rejects_non_gov_source(tmp_path, monkeypatch):
 def test_rejects_hash_mismatch(tmp_path, monkeypatch):
     manifest_path, pdf_path, manifest = _fixture(tmp_path, monkeypatch)
     manifest["sha256"] = "a" * 64
-    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    _save_manifest(manifest_path, manifest)
     result = handoff.validate_and_extract(manifest_path, pdf_path)
     assert result["reason"] == "sha256_mismatch"
 
@@ -93,7 +146,7 @@ def test_rejects_hash_mismatch(tmp_path, monkeypatch):
 def test_rejects_unsupported_retrieval_path(tmp_path, monkeypatch):
     manifest_path, pdf_path, manifest = _fixture(tmp_path, monkeypatch)
     manifest["retrieval_path"] = "direct_runner"
-    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    _save_manifest(manifest_path, manifest)
     result = handoff.validate_and_extract(manifest_path, pdf_path)
     assert result["reason"] == "unsupported_retrieval_path"
 
@@ -101,6 +154,6 @@ def test_rejects_unsupported_retrieval_path(tmp_path, monkeypatch):
 def test_rejects_pdf_name_mismatch(tmp_path, monkeypatch):
     manifest_path, pdf_path, manifest = _fixture(tmp_path, monkeypatch)
     manifest["file_name"] = "other.pdf"
-    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    _save_manifest(manifest_path, manifest)
     result = handoff.validate_and_extract(manifest_path, pdf_path)
     assert result["reason"] == "file_name_mismatch"
