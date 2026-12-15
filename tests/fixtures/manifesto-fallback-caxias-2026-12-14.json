@@ -1,0 +1,19 @@
+{
+  "schema_version": "1.0",
+  "source_robot": "robo1",
+  "destination_robot": "robo2",
+  "municipality": "Caxias do Sul",
+  "state": "RS",
+  "ibge_code": "4305108",
+  "original_source_url": "https://gcpstorage.caxias.rs.gov.br/documents/2026/12/48c205d5-1e56-423d-af7f-198515b59797.pdf",
+  "source_page_url": "https://caxias.rs.gov.br/servicos/desenvolvimento-economico/vagas-de-emprego-fgtas-sine",
+  "source_publication_date": "2026-12-14",
+  "retrieved_at": "2026-12-14T15:42:13-03:00",
+  "retrieval_path": "direct_brazilian_mobile_ip",
+  "retrieval_status": "downloaded",
+  "file_name": "48c205d5-1e56-423d-af7f-198515b59797.pdf",
+  "content_type": "application/pdf",
+  "file_size_bytes": 285285,
+  "sha256": "928e3e00bef3768cd71681be509904a3b6b1ec52ed41d3f0b89f9b9616e98b06",
+  "notes": "Horário aproximado informado pelo operador: cerca de 20 minutos antes de 2026-12-14T16:02:13-03:00. Download feito pelo navegador do celular em conexão brasileira; não foi usado Tailscale."
+}
