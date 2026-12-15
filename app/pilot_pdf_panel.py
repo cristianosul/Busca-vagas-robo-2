@@ -444,7 +444,7 @@ def extract_panel_vacancy_records(
             municipality_status = "confirmed_for_municipality"
             location_evidence = local_evidence
             location_inherited = False
-        elif other_city and other_city.casefold() != city_normalized:
+        elif other_city and _normalise_city_name(other_city) != _normalise_city_name(municipality):
             municipality_status = "other_location_named"
             location_evidence = f"Local de trabalho indicado no registro: {other_city}"
             location_inherited = False
