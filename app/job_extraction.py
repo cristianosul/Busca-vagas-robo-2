@@ -401,7 +401,6 @@ if posted_date and expiry_date and expiry_date < posted_date:
     )
     valid_through = None
 
-identifier = _identifier_value(job.get("identifier"))
     identifier = _identifier_value(job.get("identifier"))
     job_url = _canonical_value(job.get("url") or job.get("mainEntityOfPage"), page_url)
     missing = tuple(name for name, value in (
