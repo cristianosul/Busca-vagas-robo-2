@@ -1,5 +1,12 @@
+import pytest
+
 from app.provider_fallback import FallbackSearchEngine, build_configured_search_engine
-from app.search_engine import SearchProviderError, SearchQuotaExhausted, SearchResult
+from app.search_engine import (
+    SearchProviderError,
+    SearchProvidersUnavailable,
+    SearchQuotaExhausted,
+    SearchResult,
+)
 
 
 class FakeProvider:
@@ -93,3 +100,60 @@ def test_builder_preserves_provider_priority(monkeypatch):
 
     assert [provider.name for provider in engine.providers] == ["tavily", "exa", "firecrawl"]
     assert all(provider.max_calls == 6 for provider in engine.providers)
+
+
+def test_global_call_budget_is_shared_across_providers():
+    primary = FakeProvider("tavily", error=SearchProviderError("serviço indisponível"))
+    secondary = FakeProvider("exa", [result(provider="exa")])
+    tertiary = FakeProvider("firecrawl", [result("https://third.org/jobs", "firecrawl")])
+    engine = FallbackSearchEngine(
+        [primary, secondary, tertiary],
+        max_total_calls=2,
+    )
+
+    found = engine.search("vagas em Recife")
+
+    assert [item.provider for item in found] == ["exa"]
+    assert len(primary.calls) == 1
+    assert len(secondary.calls) == 1
+    assert tertiary.calls == []
+    assert engine.global_usage == {
+        "calls_made": 2,
+        "max_calls": 2,
+        "remaining": 0,
+        "exhausted": True,
+    }
+    with pytest.raises(SearchProvidersUnavailable, match="limite global"):
+        engine.search("vagas em Caxias")
+    assert len(primary.calls) + len(secondary.calls) + len(tertiary.calls) == 2
+
+
+def test_global_call_budget_counts_actual_provider_requests_only():
+    class PreflightQuotaProvider(FakeProvider):
+        def search(self, query, *, limit):
+            raise SearchQuotaExhausted("cota local já esgotada")
+
+    preflight = PreflightQuotaProvider("tavily")
+    exa = FakeProvider("exa", [result(provider="exa")])
+    engine = FallbackSearchEngine([preflight, exa], max_total_calls=1)
+
+    found = engine.search("vagas em Recife")
+
+    assert found[0].provider == "exa"
+    assert engine.global_usage["calls_made"] == 1
+    assert len(exa.calls) == 1
+
+
+def test_builder_configures_global_call_ceiling(monkeypatch):
+    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
+    monkeypatch.setenv("EXA_API_KEY", "fake-exa")
+    monkeypatch.setenv("FIRECRAWL_API_KEY", "fake-firecrawl")
+
+    engine = build_configured_search_engine(
+        max_calls_per_provider=5,
+        max_total_calls=2,
+    )
+
+    assert [provider.name for provider in engine.providers] == ["exa", "firecrawl"]
+    assert all(provider.max_calls == 5 for provider in engine.providers)
+    assert engine.global_usage["max_calls"] == 2
