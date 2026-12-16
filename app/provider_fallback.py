@@ -20,10 +20,18 @@ from app.search_engine import (
 
 
 class FallbackSearchEngine(SearchEngine):
-    """Usa um único provedor por consulta e só avança se necessário."""
+    """Usa fallback entre provedores sob um teto global compartilhado."""
 
-    def __init__(self, providers):
+    def __init__(self, providers, *, max_total_calls: int | None = None):
+        if max_total_calls is not None and (
+            isinstance(max_total_calls, bool)
+            or not isinstance(max_total_calls, int)
+            or max_total_calls < 1
+        ):
+            raise ValueError("max_total_calls deve ser um inteiro positivo.")
         super().__init__(providers)
+        self.max_total_calls = max_total_calls
+        self._total_calls_made = 0
         self._disabled_providers: dict[str, str] = {}
 
     @property
@@ -34,6 +42,35 @@ class FallbackSearchEngine(SearchEngine):
                 usage[name]["disabled"] = True
                 usage[name]["disabled_reason"] = reason
         return usage
+
+    @property
+    def global_usage(self) -> dict:
+        remaining = None
+        exhausted = False
+        if self.max_total_calls is not None:
+            remaining = max(0, self.max_total_calls - self._total_calls_made)
+            exhausted = remaining == 0
+        return {
+            "calls_made": self._total_calls_made,
+            "max_calls": self.max_total_calls,
+            "remaining": remaining,
+            "exhausted": exhausted,
+        }
+
+    def _record_provider_call(self, provider, calls_before) -> None:
+        """Conta chamadas efetuadas pelo provider, inclusive quando há erro HTTP."""
+        calls_after = getattr(provider, "calls_made", None)
+        if (
+            isinstance(calls_before, int)
+            and not isinstance(calls_before, bool)
+            and isinstance(calls_after, int)
+            and not isinstance(calls_after, bool)
+        ):
+            self._total_calls_made += max(0, calls_after - calls_before)
+        else:
+            # Provedores sem contador próprio são contabilizados de forma
+            # conservadora: cada chamada ao método search consome uma unidade.
+            self._total_calls_made += 1
 
     def search(self, query: str, limit: int = 10) -> list[SearchResult]:
         if not isinstance(query, str):
@@ -52,6 +89,7 @@ class FallbackSearchEngine(SearchEngine):
 
         errors = []
         had_successful_empty_response = False
+        global_budget_blocked = False
         available = [
             provider for provider in self.providers
             if provider.name not in self._quota_exhausted
@@ -63,24 +101,41 @@ class FallbackSearchEngine(SearchEngine):
                 + [f"{name}: cota por execução esgotada" for name in sorted(self._quota_exhausted)]
             )
 
-        # Fallback: se um serviço entrega resultados, os seguintes não são
-        # chamados. Isso evita consumir créditos em chamadas redundantes.
         for provider in available:
+            if (
+                self.max_total_calls is not None
+                and self._total_calls_made >= self.max_total_calls
+            ):
+                global_budget_blocked = True
+                errors.append(
+                    "limite global de chamadas dos provedores atingido "
+                    f"({self.max_total_calls})"
+                )
+                break
+
+            calls_before = getattr(provider, "calls_made", None)
             try:
                 raw_results = provider.search(
                     query,
                     limit=min(limit, TAVILY_MAX_RESULTS),
                 )
             except SearchQuotaExhausted as exc:
+                self._record_provider_call(provider, calls_before)
                 self._quota_exhausted.add(provider.name)
                 errors.append(f"{provider.name}: {exc}")
                 continue
             except SearchProviderError as exc:
+                self._record_provider_call(provider, calls_before)
                 message = str(exc)
                 errors.append(f"{provider.name}: {message}")
                 if "autenticação" in message.casefold() or "chave api" in message.casefold():
                     self._disabled_providers[provider.name] = message
                 continue
+            except Exception:
+                self._record_provider_call(provider, calls_before)
+                raise
+            else:
+                self._record_provider_call(provider, calls_before)
 
             if not isinstance(raw_results, Sequence):
                 raise TypeError("O provedor retornou resultados em formato inválido.")
@@ -108,13 +163,19 @@ class FallbackSearchEngine(SearchEngine):
                 return results
             had_successful_empty_response = True
 
-        if had_successful_empty_response:
+        if had_successful_empty_response and not global_budget_blocked:
             return []
+        if global_budget_blocked:
+            errors.append("a busca foi interrompida para respeitar o teto global")
         raise SearchProvidersUnavailable(errors)
 
 
-def build_configured_search_engine(*, max_calls_per_provider: int | None = None):
-    """Monta os provedores disponíveis na ordem Tavily, Exa e Firecrawl."""
+def build_configured_search_engine(
+    *,
+    max_calls_per_provider: int | None = None,
+    max_total_calls: int | None = None,
+):
+    """Monta Tavily → Exa → Firecrawl com limites individuais e globais opcionais."""
     if max_calls_per_provider is None:
         max_calls_per_provider = DEFAULT_FALLBACK_MAX_CALLS
     if (
@@ -123,6 +184,12 @@ def build_configured_search_engine(*, max_calls_per_provider: int | None = None)
         or max_calls_per_provider < 1
     ):
         raise ValueError("max_calls_per_provider deve ser um inteiro positivo.")
+    if max_total_calls is not None and (
+        isinstance(max_total_calls, bool)
+        or not isinstance(max_total_calls, int)
+        or max_total_calls < 1
+    ):
+        raise ValueError("max_total_calls deve ser um inteiro positivo.")
 
     providers = []
     if os.getenv("TAVILY_API_KEY", "").strip():
@@ -136,4 +203,4 @@ def build_configured_search_engine(*, max_calls_per_provider: int | None = None)
         raise SearchProvidersUnavailable(
             ["configure ao menos uma chave Tavily, Exa ou Firecrawl"]
         )
-    return FallbackSearchEngine(providers)
+    return FallbackSearchEngine(providers, max_total_calls=max_total_calls)
