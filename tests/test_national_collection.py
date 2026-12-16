@@ -62,3 +62,18 @@ def test_pilot_contains_one_municipality_from_each_region():
 
     assert len(PILOT_MUNICIPALITY_CODES) == 5
     assert len(set(PILOT_MUNICIPALITY_CODES)) == 5
+
+
+def test_global_call_budget_is_optional_and_parsed(monkeypatch):
+    monkeypatch.delenv("SEARCH_MAX_TOTAL_CALLS_PER_RUN", raising=False)
+    assert national_collection._configured_global_call_budget() is None
+
+    monkeypatch.setenv("SEARCH_MAX_TOTAL_CALLS_PER_RUN", "2")
+    assert national_collection._configured_global_call_budget() == 2
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "two", "2.5"])
+def test_global_call_budget_rejects_invalid_values(monkeypatch, value):
+    monkeypatch.setenv("SEARCH_MAX_TOTAL_CALLS_PER_RUN", value)
+    with pytest.raises(ValueError, match="SEARCH_MAX_TOTAL_CALLS_PER_RUN"):
+        national_collection._configured_global_call_budget()
