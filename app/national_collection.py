@@ -1,8 +1,8 @@
 """Orquestrador nacional limitado do Busca Vagas — Robô 2.
 
-A pesquisa preserva o teto explícito de consultas Tavily. Exa e Firecrawl,
-quando configurados, usam seus próprios tetos por execução como fallback.
-O registro completo do catálogo continua sendo uma operação explícita.
+A pesquisa preserva um teto global de chamadas aos provedores, compartilhado
+entre Tavily, Exa e Firecrawl. O registro completo do catálogo continua sendo
+uma operação explícita.
 """
 
 import argparse
@@ -93,13 +93,27 @@ def _provider_keys_configured() -> bool:
     )
 
 
+def _configured_global_call_budget() -> int | None:
+    """Lê um teto global opcional, sem alterar workflows que não o definam."""
+    raw = os.getenv("SEARCH_MAX_TOTAL_CALLS_PER_RUN", "").strip()
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError("SEARCH_MAX_TOTAL_CALLS_PER_RUN deve ser um inteiro positivo.") from exc
+    if value < 1:
+        raise ValueError("SEARCH_MAX_TOTAL_CALLS_PER_RUN deve ser um inteiro positivo.")
+    return value
+
+
 def run_next_batch(
     *,
     max_municipalities=DEFAULT_RUN_MUNICIPALITIES,
     max_queries=DEFAULT_MAX_QUERIES,
     limit_per_query=DEFAULT_RESULTS_PER_QUERY,
 ) -> dict:
-    """Pesquisa o primeiro lote pendente; nunca registra o catálogo inteiro."""
+    """Pesquisa o primeiro lote pendente dentro de um teto global de chamadas."""
     _validate_run_limits(max_municipalities, max_queries)
     if (
         isinstance(limit_per_query, bool)
@@ -153,6 +167,7 @@ def run_next_batch(
             "batch_index": blocked_batch,
             "worker": None,
             "query_budget": 0,
+            "global_usage": {"calls_made": 0, "max_calls": 0, "remaining": 0, "exhausted": False},
             "query_budget_note": "Nenhuma consulta foi iniciada; há reservas ativas no lote.",
         }
     if selected_batch is None:
@@ -162,13 +177,16 @@ def run_next_batch(
             "batch_index": None,
             "worker": None,
             "query_budget": 0,
+            "global_usage": {"calls_made": 0, "max_calls": 0, "remaining": 0, "exhausted": False},
         }
 
     allowed_attempts = min(max_municipalities, max_queries // 2)
     query_budget = allowed_attempts * 2
-    
+
+    global_call_budget = _configured_global_call_budget()
     search_engine = build_configured_search_engine(
         max_calls_per_provider=query_budget,
+        max_total_calls=global_call_budget,
     )
     coordinator = NationalDiscoveryCoordinator(search_engine)
     stats = run_worker(
@@ -179,20 +197,25 @@ def run_next_batch(
     )
 
     provider_usage = search_engine.provider_usage
-    provider_calls = sum(
-        item["calls_made"] for item in provider_usage.values()
-    )
-    provider_remaining = sum(
-        max(0, query_budget - item["calls_made"])
-        for item in provider_usage.values()
-    )
+    global_usage = search_engine.global_usage
+    if global_usage["max_calls"] is not None:
+        provider_calls = global_usage["calls_made"]
+        provider_remaining = global_usage["remaining"]
+    else:
+        provider_calls = sum(item["calls_made"] for item in provider_usage.values())
+        provider_remaining = sum(
+            max(0, query_budget - item["calls_made"])
+            for item in provider_usage.values()
+        )
 
     stats["query_budget"] = query_budget
     stats["queries_attempted"] = provider_calls
     stats["queries_remaining"] = provider_remaining
     stats["provider_call_budget_per_provider"] = query_budget
-    stats["municipality_attempts_limit"] = allowed_attempts
+    if global_usage["max_calls"] is not None:
+        stats["global_call_budget"] = global_usage["max_calls"]
     stats["provider_usage"] = provider_usage
+    stats["global_usage"] = global_usage
 
     if stats.get("paused_due_to_quota"):
         status = "paused_due_to_provider_limits"
@@ -208,6 +231,7 @@ def run_next_batch(
         "batch_progress": get_batch_progress(selected_batch),
         "query_budget": query_budget,
         "provider_usage": provider_usage,
+        "global_usage": global_usage,
         "worker": stats,
     }
 
