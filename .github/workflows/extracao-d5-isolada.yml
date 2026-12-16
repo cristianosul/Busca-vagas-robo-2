@@ -46,7 +46,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$PUBLISHING_ENABLED" = "false"
-          test "$DISCOVERY_RESULT_ID" = "2221" || {
+          test "$DISCOVERY_RESULT_ID" = "2219,2220 e 2221" || {
             echo "::error::Este piloto está restrito à descoberta 2221, previamente inspecionada."
             exit 1
           }
