@@ -17,12 +17,12 @@ jobs:
     timeout-minutes: 15
     env:
       DATABASE_URL: ${{ secrets.DATABASE_URL_D5 }}
-      TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
+      # Tavily ficou fora desta etapa: a execução anterior confirmou cota esgotada.
       EXA_API_KEY: ${{ secrets.EXA_API_KEY }}
       FIRECRAWL_API_KEY: ${{ secrets.FIRECRAWL_API_KEY }}
       PUBLISHING_ENABLED: "false"
+      SEARCH_MAX_TOTAL_CALLS_PER_RUN: "2"
       PYTHONUNBUFFERED: "1"
-      TAVILY_MAX_CALLS_PER_RUN: "2"
       EXA_MAX_CALLS_PER_RUN: "2"
       FIRECRAWL_MAX_CALLS_PER_RUN: "2"
 
@@ -40,20 +40,34 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Validar destino, publicação e buscadores
+      - name: Validar destino D5, publicação e buscadores
         shell: bash
         run: |
           set -euo pipefail
           test "$PUBLISHING_ENABLED" = "false"
+          test "$SEARCH_MAX_TOTAL_CALLS_PER_RUN" = "2"
           test -n "$DATABASE_URL" || {
-            echo "Configure o segredo DATABASE_URL_D5 com a conexão do branch Neon D5."
+            echo "Configure DATABASE_URL_D5 com a conexão do branch Neon D5."
             exit 1
           }
-          if [ -z "$TAVILY_API_KEY" ] && [ -z "$EXA_API_KEY" ] && [ -z "$FIRECRAWL_API_KEY" ]; then
-            echo "Configure ao menos um provedor: TAVILY_API_KEY, EXA_API_KEY ou FIRECRAWL_API_KEY."
+          python - <<'PY'
+          import os
+          from urllib.parse import urlparse
+
+          host = urlparse(os.environ["DATABASE_URL"]).hostname
+          allowed = {
+              "ep-silent-haze-bet40v1t.c-9.us-east-2.aws.neon.tech",
+              "ep-silent-haze-bet40v1t-pooler.c-9.us-east-2.aws.neon.tech",
+          }
+          if host not in allowed:
+              raise SystemExit("DATABASE_URL_D5 não aponta para o endpoint conhecido do branch isolado D5.")
+          print("Endpoint D5 confirmado; nenhum segredo foi exibido.")
+          PY
+          if [ -z "$EXA_API_KEY" ] && [ -z "$FIRECRAWL_API_KEY" ]; then
+            echo "Configure EXA_API_KEY ou FIRECRAWL_API_KEY."
             exit 1
           fi
-          echo "Destino D5 configurado; publicação desativada; limite: 1 município e 2 consultas por provedor."
+          echo "Teto global: 2 chamadas entre todos os provedores; 1 município; publicação desativada."
 
       - name: Pesquisar somente o próximo município pendente
         run: |
