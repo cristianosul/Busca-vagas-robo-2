@@ -395,7 +395,7 @@ def _job_from_jsonld(job: dict[str, Any], page_url: str, company_hint: str | Non
     posted_date = _schema_date(date_posted)
     expiry_date = _schema_date(valid_through)
 
-if posted_date and expiry_date and expiry_date < posted_date:
+    if posted_date and expiry_date and expiry_date < posted_date:
     date_warnings.append(
         "validThrough anterior a datePosted; validade descartada por inconsistência."
     )
