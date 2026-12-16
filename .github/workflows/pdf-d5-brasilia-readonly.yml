@@ -1,4 +1,4 @@
-name: D5 — leitura isolada do PDF oficial de Brasília
+name: D5 — diagnóstico de leitura do PDF oficial de Brasília
 
 on:
   workflow_dispatch:
@@ -12,7 +12,7 @@ concurrency:
 
 jobs:
   read-official-pdf:
-    name: Ler somente o PDF oficial de Brasília (descoberta 2220)
+    name: Diagnosticar PDF oficial de Brasília (descoberta 2220)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
@@ -33,44 +33,62 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Validar alvo fixo e publicação desativada
+      - name: Validar execução somente leitura
         shell: bash
         run: |
           set -euo pipefail
           test "$PUBLISHING_ENABLED" = "false"
-          echo "Alvo fixo: descoberta 2220 — PDF oficial da Agência Brasília."
+          echo "Alvo fixo: descoberta 2220 — Brasília/DF."
           echo "Banco de dados: NÃO UTILIZADO."
           echo "Fila: NÃO UTILIZADA."
           echo "Candidatos: NÃO CRIADOS."
           echo "Publicação: DESATIVADA."
 
-      - name: Ler e analisar somente o PDF oficial
+      - name: Testar endereços oficiais e exibir diagnóstico
         run: |
           python - <<'PY'
           import json
           from app.pilot_pdf_panel import read_official_panel_pdf
 
-          url = "https://agenciabrasilia.df.gov.br/documents/d/guest/vagas-abertas-em-10-12-2026-pdf"
-          result = read_official_panel_pdf(
-              url,
-              "Brasília",
-              "DF",
-              source_publication_date="2026-12-10",
-          )
+          urls = [
+              "https://www.agenciabrasilia.df.gov.br/documents/d/guest/vagas-abertas-em-10-12-2026-pdf",
+              "https://agenciabrasilia.df.gov.br/documents/d/guest/vagas-abertas-em-10-12-2026-pdf",
+          ]
 
-          records = result.get("records") or []
+          attempts = []
+          successful = None
+
+          for url in urls:
+              result = read_official_panel_pdf(
+                  url,
+                  "Brasília",
+                  "DF",
+                  source_publication_date="2026-12-10",
+              )
+              records = result.get("records") or []
+              attempts.append({
+                  "url": url,
+                  "status": result.get("status"),
+                  "error": result.get("error"),
+                  "final_url": result.get("final_url"),
+                  "redirects_followed": result.get("redirects_followed"),
+                  "parser": result.get("parser"),
+                  "pages_read": result.get("pages_read"),
+                  "panel_reference_date": result.get("panel_reference_date"),
+                  "panel_reference_date_status": result.get("panel_reference_date_status"),
+                  "records_count": len(records),
+                  "records_sample": records[:5],
+              })
+              if result.get("status") == "fetched":
+                  successful = result
+                  break
+
           summary = {
               "discovery_result_id": 2220,
-              "source_url": url,
-              "status": result.get("status"),
-              "extraction_status": result.get("extraction_status"),
-              "parser": result.get("parser"),
-              "pages_read": result.get("pages_read"),
-              "panel_reference_date": result.get("panel_reference_date"),
-              "panel_reference_date_status": result.get("panel_reference_date_status"),
-              "panel_reference_date_age_days": result.get("panel_reference_date_age_days"),
-              "records_count": len(records),
-              "records_sample": records[:10],
+              "municipality": "Brasília",
+              "state": "DF",
+              "attempts": attempts,
+              "successful": successful is not None,
               "persistence": "none",
               "database_access": False,
               "queue_access": False,
@@ -79,10 +97,10 @@ jobs:
           }
           print(json.dumps(summary, ensure_ascii=False, sort_keys=True, indent=2))
 
-          if result.get("status") != "fetched":
-              raise SystemExit("PDF não pôde ser lido com os controles de segurança.")
-          if result.get("panel_reference_date_status") != "current":
-              raise SystemExit("Painel não está dentro da janela de atualidade configurada.")
-          if not records:
+          if successful is None:
+              raise SystemExit("Nenhum endereço pôde ser lido; consulte o campo error de cada tentativa.")
+          if successful.get("panel_reference_date_status") != "current":
+              raise SystemExit("PDF lido, mas a data do painel não está dentro da janela de atualidade.")
+          if not successful.get("records"):
               raise SystemExit("PDF lido, mas nenhum registro de vaga foi separado.")
           PY
