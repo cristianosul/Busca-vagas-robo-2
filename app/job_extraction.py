@@ -388,11 +388,6 @@ def _job_from_jsonld(job: dict[str, Any], page_url: str, company_hint: str | Non
         if resolved and resolved not in application_urls:
             application_urls.append(resolved)
 
-    
-        "validThrough anterior a datePosted; validade descartada por inconsistência."
-    )
-    valid_through = None
-
     title = _first_text(job.get("title"), job.get("name"))
     date_posted = _clean_text(job.get("datePosted"), 100)
     valid_through = _clean_text(job.get("validThrough"), 100)
