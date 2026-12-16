@@ -388,6 +388,11 @@ def _job_from_jsonld(job: dict[str, Any], page_url: str, company_hint: str | Non
         if resolved and resolved not in application_urls:
             application_urls.append(resolved)
 
+    
+        "validThrough anterior a datePosted; validade descartada por inconsistência."
+    )
+    valid_through = None
+
     title = _first_text(job.get("title"), job.get("name"))
     date_posted = _clean_text(job.get("datePosted"), 100)
     valid_through = _clean_text(job.get("validThrough"), 100)
@@ -396,10 +401,10 @@ def _job_from_jsonld(job: dict[str, Any], page_url: str, company_hint: str | Non
     expiry_date = _schema_date(valid_through)
 
     if posted_date and expiry_date and expiry_date < posted_date:
-    date_warnings.append(
-        "validThrough anterior a datePosted; validade descartada por inconsistência."
-    )
-    valid_through = None
+        date_warnings.append(
+            "validThrough anterior a datePosted; validade descartada por inconsistência."
+        )
+        valid_through = None
 
     identifier = _identifier_value(job.get("identifier"))
     job_url = _canonical_value(job.get("url") or job.get("mainEntityOfPage"), page_url)
