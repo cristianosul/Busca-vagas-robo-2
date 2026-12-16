@@ -14,6 +14,7 @@ import json
 import re
 from typing import Any, Iterator
 from urllib.parse import urljoin, urlparse, urlunparse
+from datetime import date
 
 MAX_HTML_BYTES = 2 * 1024 * 1024
 MAX_DESCRIPTION_CHARS = 50_000
@@ -345,6 +346,18 @@ def _canonical_value(value: Any, page_url: str) -> str | None:
     return _resolve_candidate_url(value, page_url)
 
 
+def _schema_date(value: str | None) -> date | None:
+    if not value:
+        return None
+    match = re.match(r"^\s*(\d{4}-\d{2}-\d{2})", value)
+    if not match:
+        return None
+    try:
+        return date.fromisoformat(match.group(1))
+    except ValueError:
+        return None
+
+
 def _job_from_jsonld(job: dict[str, Any], page_url: str, company_hint: str | None, canonical_url: str | None) -> ExtractedJob:
     organization = job.get("hiringOrganization")
     company = None
@@ -378,6 +391,17 @@ def _job_from_jsonld(job: dict[str, Any], page_url: str, company_hint: str | Non
     title = _first_text(job.get("title"), job.get("name"))
     date_posted = _clean_text(job.get("datePosted"), 100)
     valid_through = _clean_text(job.get("validThrough"), 100)
+    date_warnings: list[str] = []
+    posted_date = _schema_date(date_posted)
+    expiry_date = _schema_date(valid_through)
+
+if posted_date and expiry_date and expiry_date < posted_date:
+    date_warnings.append(
+        "validThrough anterior a datePosted; validade descartada por inconsistência."
+    )
+    valid_through = None
+
+identifier = _identifier_value(job.get("identifier"))
     identifier = _identifier_value(job.get("identifier"))
     job_url = _canonical_value(job.get("url") or job.get("mainEntityOfPage"), page_url)
     missing = tuple(name for name, value in (
@@ -385,7 +409,7 @@ def _job_from_jsonld(job: dict[str, Any], page_url: str, company_hint: str | Non
         ("location", location), ("employment_type", employment_type),
         ("date_posted", date_posted), ("valid_through", valid_through),
     ) if not value)
-    warnings = []
+    warnings = list(date_warnings)
     if not company:
         warnings.append("Empresa não identificada nos dados estruturados.")
     if not description:
