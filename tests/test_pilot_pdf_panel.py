@@ -1,4 +1,3 @@
-
 from datetime import date
 from types import SimpleNamespace
 
@@ -98,7 +97,7 @@ def test_html_fallback_uses_shared_secure_fetcher_and_preserves_two_mb_limit(mon
 
 def test_pdf_reader_uses_shared_secure_fetcher_with_original_fifteen_mb_limit(monkeypatch):
     class FakePage:
-        def extract_text(self):
+        def extract_text(self, **kwargs):
             return (
                 "14/12/2026 (Segunda-feira)\n"
                 "A FGTAS/SINE de Caxias do Sul - RS oferece vagas para o dia 14/12/2026.\n"
@@ -171,7 +170,7 @@ def test_pdf_reader_rejects_non_official_hosts_without_network():
 
 def test_pdf_reader_downloads_and_extracts_with_bounded_page_parser(monkeypatch):
     class FakePage:
-        def extract_text(self):
+        def extract_text(self, **kwargs):
             return (
                 "14/12/2026 (Segunda-feira)\n"
                 "A FGTAS/SINE de Caxias do Sul - RS oferece vagas para o dia 14/12/2026.\n"
@@ -234,17 +233,14 @@ def test_other_location_rejects_job_descriptions_and_neighborhoods(description):
     from app.pilot_pdf_panel import _other_location
 
     assert _other_location(description) is None
-    
+
 
 def test_city_state_evidence_matches_municipality_without_diacritics():
     from app.pilot_pdf_panel import _city_state_evidence_text
 
     evidence = _city_state_evidence_text(
-        "LOCAL DE TRABALHO EM CAMAQUA\nRS",
-        "Camaquã",
-        "RS",
+        "LOCAL DE TRABALHO EM CAMAQUA\nRS", "Camaquã", "RS",
     )
-
     assert evidence == "LOCAL DE TRABALHO EM CAMAQUA | RS"
 
 
@@ -253,11 +249,8 @@ def test_accentless_variant_of_panel_municipality_is_not_other_city():
         "Painel FGTAS CAMAQUA - RS\n"
         "9374268 - AÇOUGUEIRO\n"
         "LOCAL DE TRABALHO EM CAMAQUA",
-        "Camaquã",
-        "RS",
-        "https://fgtas.rs.gov.br/painel.pdf",
+        "Camaquã", "RS", "https://fgtas.rs.gov.br/painel.pdf",
     )
-
     assert len(records) == 1
     assert records[0]["municipality_status"] == "confirmed_for_municipality"
     assert records[0]["location_inherited_from_panel_header"] is True
@@ -271,14 +264,10 @@ def test_explicit_other_work_municipality_overrides_incidental_panel_city_refere
         "LOCAL DE TRABALHO EM GARIBALDI\n"
         "Referência administrativa do painel: Caxias do Sul - RS\n"
     )
-
     records = extract_panel_vacancy_records(
-        text,
-        "Caxias do Sul",
-        "RS",
+        text, "Caxias do Sul", "RS",
         "https://gcpstorage.caxias.rs.gov.br/painel.pdf",
     )
-
     assert len(records) == 1
     assert records[0]["code"] == "9374324"
     assert records[0]["municipality_status"] == "other_location_named"
@@ -286,4 +275,146 @@ def test_explicit_other_work_municipality_overrides_incidental_panel_city_refere
     assert records[0]["location_inherited_from_panel_header"] is False
     assert "different_work_municipality_explicitly_named" in records[0]["flags"]
     assert records[0]["decision"] == "review"
-    
+
+
+# --- Novos testes: tabela da Agência Brasília/DF ---
+
+
+def test_agencia_brasilia_update_date_format_is_recognized():
+    text = "Vagas atualizadas em 10/12/2026, às 16h26 sujeitas a alterações."
+    assert extract_panel_reference_date(text) == "2026-12-10"
+
+
+def test_brasilia_markdown_table_extracts_rows_without_inventing_official_code():
+    text = """Vagas atualizadas em 10/12/2026, às 16h26.
+Secretaria de Desenvolvimento Econômico, Trabalho e Renda - Governo do Distrito Federal
+| VAGA | CIDADE | QUANTIDADE | SALÁRIO | BENEFÍCIOS | EXPERIÊNCIA COMPROVADA | ESCOLARIDADE |
+|---|---|---:|---|---|---|---|
+| AÇOUGUEIRO | CEILANDIA NORTE | 10 | R$ 2.590,00 | + BENEFÍCIOS | SIM | NÃO EXIGIDA |
+| AJUDANTE DE OBRAS | ASA SUL | 5 | R$ 1.738,00 | + BENEFÍCIOS | NÃO | NÃO EXIGIDA |
+| ATENDENTE DE LOJAS | LOCAL DE TRABALHO NÃO FIXO. | 5 | R$ 1.790,26 | + BENEFÍCIOS | SIM | MÉDIO COMPLETO |
+TOTAL DE VAGAS: 963
+"""
+    records = extract_panel_vacancy_records(
+        text, "Brasília", "DF", "https://www.agenciabrasilia.df.gov.br/documents/vagas.pdf",
+        source_publication_date="2026-12-10",
+    )
+    assert len(records) == 3
+    assert records[0]["title"] == "AÇOUGUEIRO"
+    assert records[0]["job_location"] == "CEILANDIA NORTE"
+    assert records[0]["quantity"] == 10
+    assert records[0]["salary_text"] == "R$ 2.590,00"
+    assert records[0]["experience_required"] is True
+    assert records[0]["education"] == "NÃO EXIGIDA"
+    assert records[0]["code"] is None
+    assert records[0]["source_row_id"] == "DF-ROW-001"
+    assert records[0]["municipality_status"] == "not_confirmed"
+    assert records[0]["decision"] == "review"
+    assert records[2]["job_location"] == "LOCAL DE TRABALHO NÃO FIXO."
+    assert records[2]["application_url"] is None
+    assert records[2]["panel_reference_date"] == "2026-12-10"
+
+
+def test_brasilia_vertical_cell_extraction_handles_cells_on_separate_lines():
+    text = """Vagas atualizadas em 10/12/2026, às 16h26.
+VAGA
+CIDADE
+QUANTIDADE
+SALÁRIO
+BENEFÍCIOS
+EXPERIÊNCIA COMPROVADA
+ESCOLARIDADE
+AÇOUGUEIRO
+CEILANDIA NORTE
+10
+R$ 2.590,00
++ BENEFÍCIOS
+SIM
+NÃO EXIGIDA
+AJUDANTE DE OBRAS
+ASA SUL
+5
+R$ 1.738,00
++ BENEFÍCIOS
+NÃO
+NÃO EXIGIDA
+"""
+    records = extract_panel_vacancy_records(
+        text, "Brasília", "DF", "https://www.agenciabrasilia.df.gov.br/documents/vagas.pdf",
+        source_publication_date="2026-12-10",
+    )
+    assert len(records) == 2
+    assert records[0]["title"] == "AÇOUGUEIRO"
+    assert records[0]["job_location"] == "CEILANDIA NORTE"
+    assert records[1]["title"] == "AJUDANTE DE OBRAS"
+    assert records[1]["job_location"] == "ASA SUL"
+
+
+def test_brasilia_layout_rows_with_column_spacing_are_extracted():
+    text = """Vagas atualizadas em 10/12/2026, às 16h26.
+VAGA       CIDADE       QUANTIDADE       SALÁRIO       BENEFÍCIOS       EXPERIÊNCIA COMPROVADA       ESCOLARIDADE
+AÇOUGUEIRO       CEILANDIA NORTE       10       R$ 2.590,00       + BENEFÍCIOS       SIM       NÃO EXIGIDA
+"""
+    records = extract_panel_vacancy_records(
+        text, "Brasília", "DF", "https://www.agenciabrasilia.df.gov.br/documents/vagas.pdf",
+    )
+    assert len(records) == 1
+    assert records[0]["title"] == "AÇOUGUEIRO"
+    assert records[0]["quantity"] == 10
+
+
+def test_brasilia_pdf_reader_chooses_layout_text_when_it_extracts_more_rows(monkeypatch):
+    plain = "Vagas atualizadas em 10/12/2026, às 16h26.\nSem dados tabulares na camada simples."
+    layout = """Vagas atualizadas em 10/12/2026, às 16h26.
+| VAGA | CIDADE | QUANTIDADE | SALÁRIO | BENEFÍCIOS | EXPERIÊNCIA COMPROVADA | ESCOLARIDADE |
+| AÇOUGUEIRO | CEILANDIA NORTE | 10 | R$ 2.590,00 | + BENEFÍCIOS | SIM | NÃO EXIGIDA |
+"""
+
+    class FakeReader:
+        def __init__(self, stream, strict=False):
+            self.pages = [SimpleNamespace(extract_text=lambda **kwargs: layout if kwargs else plain)]
+
+    monkeypatch.setattr("pypdf.PdfReader", FakeReader)
+    monkeypatch.setattr(
+        job_page_fetcher,
+        "fetch_job_pdf",
+        lambda url, *, max_bytes: SimpleNamespace(
+            content=b"%PDF-1.4 test fixture", final_url=url, redirects=()
+        ),
+    )
+    result = read_official_panel_pdf(
+        "https://www.agenciabrasilia.df.gov.br/documents/vagas.pdf",
+        "Brasília", "DF", source_publication_date="2026-12-10",
+        today=date(2026, 12, 17),
+    )
+    assert result["status"] == "fetched"
+    assert result["text_mode"] == "layout"
+    assert result["panel_reference_date"] == "2026-12-10"
+    assert result["panel_reference_date_status"] == "current"
+    assert result["vacancy_records_count"] == 1
+    assert result["records"][0]["decision"] == "review"
+
+
+def test_brasilia_parser_is_not_activated_for_unrelated_or_unidentified_documents():
+    text = "Vagas atualizadas em 10/12/2026. Lista sem tabela ou quantidade."
+    assert extract_panel_vacancy_records(
+        text, "Brasília", "DF", "https://www.agenciabrasilia.df.gov.br/documento.pdf",
+    ) == []
+
+
+def test_brasilia_compact_pdf_text_rows_are_extracted():
+    text = """Vagas atualizadas em 10/12/2026, às 16h26.
+VAGA CIDADE QUANTIDADE SALÁRIO BENEFÍCIOS EXPERIÊNCIA COMPROVADA ESCOLARIDADE
+AÇOUGUEIRO CEILANDIA NORTE 10 R$ 2.590,00 + BENEFÍCIOS SIM NÃO EXIGIDA
+AJUDANTE DE OBRAS ASA SUL 5 R$ 1.738,00 + BENEFÍCIOS NÃO NÃO EXIGIDA
+TOTAL DE VAGAS: 963
+"""
+    records = extract_panel_vacancy_records(
+        text, "Brasília", "DF", "https://www.agenciabrasilia.df.gov.br/documents/vagas.pdf",
+    )
+    assert len(records) == 2
+    assert records[0]["title"] == "AÇOUGUEIRO"
+    assert records[0]["job_location"] == "CEILANDIA NORTE"
+    assert records[0]["quantity"] == 10
+    assert records[0]["experience_required"] is True
+    assert records[1]["title"] == "AJUDANTE DE OBRAS"
