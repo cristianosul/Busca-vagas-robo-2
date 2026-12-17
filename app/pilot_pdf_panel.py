@@ -1,4 +1,3 @@
-
 """Leitura limitada de painéis oficiais de vagas em PDF (somente leitura).
 
 Este módulo não grava em banco, fila ou candidatos. Registros extraídos ficam
@@ -242,9 +241,12 @@ def _parse_date(text: str) -> date | None:
 
 
 def extract_panel_reference_date(text: str) -> str | None:
-    """Obtém a data de validade do painel, não a data de publicação da página."""
+    """Obtém a data de atualização/validade do painel."""
     head = (text or "")[:7000]
     patterns = (
+        # Formato da Agência Brasília: "Vagas atualizadas em 10/12/2026".
+        r"\bvagas?\s+atualizadas?\s+em\s+"
+        r"(\d{1,2}/\d{1,2}/20\d{2}|\d{1,2}\s+de\s+[a-zç]+\s+de\s+20\d{2})",
         r"\bvagas?\b.{0,140}?\b(?:para|do\s+dia)\s+(?:o\s+dia\s+)?"
         r"(\d{1,2}/\d{1,2}/20\d{2}|\d{1,2}\s+de\s+[a-zç]+\s+de\s+20\d{2})",
         r"^\s*(\d{1,2}/\d{1,2}/20\d{2})\b",
@@ -279,11 +281,11 @@ def assess_panel_reference_date(
 
 
 def extract_pdf_text(content: bytes) -> dict:
-    """Usa pypdf e pdfplumber como fallback; não usa OCR."""
+    """Extrai texto normal e em layout; não usa OCR."""
     if not isinstance(content, (bytes, bytearray)) or not bytes(content).startswith(b"%PDF-"):
-        return {"text": "", "parser": None, "pages_read": 0}
+        return {"text": "", "layout_text": "", "parser": None, "pages_read": 0}
     data = bytes(content)
-    pieces, parser, pages_read = [], None, 0
+    pieces, layout_pieces, parser, pages_read = [], [], None, 0
     try:
         from pypdf import PdfReader
         reader = PdfReader(BytesIO(data), strict=False)
@@ -291,11 +293,17 @@ def extract_pdf_text(content: bytes) -> dict:
             value = page.extract_text() or ""
             if value.strip():
                 pieces.append(value)
+            try:
+                layout_value = page.extract_text(extraction_mode="layout") or ""
+            except (TypeError, ValueError, NotImplementedError):
+                layout_value = ""
+            if layout_value.strip():
+                layout_pieces.append(layout_value)
             pages_read += 1
         if pieces:
             parser = "pypdf"
     except Exception:
-        pieces, pages_read = [], 0
+        pieces, layout_pieces, pages_read = [], [], 0
     if not pieces:
         try:
             import pdfplumber
@@ -308,9 +316,10 @@ def extract_pdf_text(content: bytes) -> dict:
             if pieces:
                 parser = "pdfplumber"
         except Exception:
-            pieces, pages_read = [], 0
+            pieces, layout_pieces, pages_read = [], [], 0
     return {
         "text": "\n\n".join(pieces)[:MAX_PDF_TEXT_CHARS],
+        "layout_text": "\n\n".join(layout_pieces)[:MAX_PDF_TEXT_CHARS],
         "parser": parser,
         "pages_read": pages_read,
     }
@@ -401,21 +410,401 @@ def _other_location(block: str) -> str | None:
     return candidate
 
 
+def _clean_table_cell(value: str) -> str:
+    value = unescape(str(value or ""))
+    value = value.replace("\u00a0", " ").replace("\u200b", "")
+    return re.sub(r"\s+", " ", value).strip(" \t|;:")
+
+
+def _is_table_heading_line(line: str) -> bool:
+    normal = _normalise_city_name(line)
+    if not normal:
+        return True
+    if "vagas atualizadas em" in normal or "secretaria de desenvolvimento" in normal:
+        return True
+    if "total de vagas" in normal or normal in {"vaga", "vagas", "cargo", "cidade", "quantidade", "salario", "beneficios", "escolaridade", "experiencia comprovada", "pcd"}:
+        return True
+    return False
+
+
+def _make_brasilia_table_record(
+    *, row_number: int, title: str, location: str, quantity: str,
+    salary: str, benefits: str, qualifier: str, education: str,
+    qualifier_label: str, municipality: str, state: str, source_url: str,
+    source_publication_date: str | None, panel_date: str | None,
+) -> dict | None:
+    title = _clean_table_cell(title)
+    location = _clean_table_cell(location)
+    quantity = _clean_table_cell(quantity)
+    salary = _clean_table_cell(salary)
+    benefits = _clean_table_cell(benefits)
+    qualifier = _clean_table_cell(qualifier).upper().replace("Ã", "A")
+    education = _clean_table_cell(education)
+    quantity_match = re.fullmatch(r"\d{1,4}", quantity)
+    salary_match = re.search(r"R\$\s*[\d.]+,\d{2}", salary, re.I)
+    if not title or not location or not quantity_match or not salary_match:
+        return None
+    quantity_value = int(quantity)
+    if quantity_value <= 0 or quantity_value > 10000:
+        return None
+    if qualifier not in {"SIM", "NAO"}:
+        qualifier = ""
+
+    flags = [
+        "panel_record_not_individually_published",
+        "employer_not_proven_in_panel_record",
+        "individual_application_link_not_found",
+        "source_scope_state_confirmed",
+        "row_locality_is_not_municipality_confirmation",
+        "source_row_id_is_synthetic_not_official_vacancy_code",
+    ]
+    if not qualifier:
+        flags.append("experience_or_pcd_value_not_extracted")
+    if not education:
+        flags.append("education_value_not_extracted")
+
+    record = {
+        "code": None,
+        "source_row_id": f"DF-ROW-{row_number:03d}",
+        "source_row_number": row_number,
+        "title": title[:180],
+        "source_url": source_url,
+        "source_type": "official_employment_panel_pdf_table",
+        "source_publication_date": source_publication_date,
+        "panel_reference_date": panel_date,
+        "job_publication_date": None,
+        "municipality": municipality,
+        "state": state,
+        "municipality_status": "not_confirmed",
+        "municipality_evidence": None,
+        "location_inherited_from_panel_header": False,
+        "other_municipality_named": None,
+        "job_location": location[:180],
+        "quantity": quantity_value,
+        "salary_text": salary_match.group(0),
+        "benefits": benefits or None,
+        "experience_or_pcd_flag": qualifier or None,
+        "experience_or_pcd_label": qualifier_label or "EXPERIENCIA_OU_PCD_NAO_CONFIRMADO",
+        "education": education[:180] or None,
+        "excerpt": f"{title} | {location} | {quantity_value} | {salary_match.group(0)} | {benefits} | {qualifier} | {education}"[:650],
+        "application_url": None,
+        "decision": "review",
+        "flags": flags,
+    }
+    if qualifier_label == "EXPERIENCIA COMPROVADA":
+        record["experience_required"] = qualifier == "SIM" if qualifier else None
+    elif qualifier_label == "PCD":
+        record["pcd_only"] = qualifier == "SIM" if qualifier else None
+    return record
+
+
+def _qualifier_label_from_context(text: str) -> str:
+    normal = _normalise_city_name(text)
+    if re.search(r"\bpcd\b", normal):
+        return "PCD"
+    if "experiencia comprovada" in normal:
+        return "EXPERIENCIA COMPROVADA"
+    return "EXPERIENCIA_OU_PCD_NAO_CONFIRMADO"
+
+
+def _parse_brasilia_pipe_rows(
+    text: str, municipality: str, state: str, source_url: str,
+    source_publication_date: str | None, panel_date: str | None,
+) -> list[dict]:
+    records = []
+    row_number = 0
+    qualifier_label = "EXPERIENCIA_OU_PCD_NAO_CONFIRMADO"
+    for line in (text or "").splitlines():
+        if "|" not in line:
+            if "PCD" in line.upper():
+                qualifier_label = "PCD"
+            elif "EXPERIÊNCIA COMPROVADA" in line.upper() or "EXPERIENCIA COMPROVADA" in line.upper():
+                qualifier_label = "EXPERIENCIA COMPROVADA"
+            continue
+        cells = [_clean_table_cell(part) for part in line.strip().strip("|").split("|")]
+        cells = [cell for cell in cells if cell]
+        if len(cells) < 7:
+            continue
+        joined = _normalise_city_name(" ".join(cells[:7]))
+        if "vaga" in joined or "cargo" in joined or set(joined.replace(" ", "")) <= {"-", ":"}:
+            if "pcd" in joined:
+                qualifier_label = "PCD"
+            elif "experiencia comprovada" in joined:
+                qualifier_label = "EXPERIENCIA COMPROVADA"
+            continue
+        # As sete colunas são cargo, local, quantidade, salário, benefícios,
+        # experiência/PCD e escolaridade. O conteúdo original é preservado.
+        record = _make_brasilia_table_record(
+            row_number=row_number + 1,
+            title=cells[0], location=cells[1], quantity=cells[2],
+            salary=cells[3], benefits=cells[4], qualifier=cells[5],
+            education=cells[6], qualifier_label=qualifier_label,
+            municipality=municipality, state=state, source_url=source_url,
+            source_publication_date=source_publication_date, panel_date=panel_date,
+        )
+        if record:
+            row_number += 1
+            record["source_row_number"] = row_number
+            record["source_row_id"] = f"DF-ROW-{row_number:03d}"
+            records.append(record)
+        if len(records) >= MAX_RECORDS:
+            break
+    return records
+
+
+def _parse_brasilia_spaced_rows(
+    text: str, municipality: str, state: str, source_url: str,
+    source_publication_date: str | None, panel_date: str | None,
+) -> list[dict]:
+    records = []
+    qualifier_label = "EXPERIENCIA_OU_PCD_NAO_CONFIRMADO"
+    for line in (text or "").splitlines():
+        # Divide antes de normalizar espaços: no modo layout do pypdf, as
+        # colunas são separadas por blocos de espaços alinhados.
+        normal = _normalise_city_name(line)
+        if "pcd" in normal:
+            qualifier_label = "PCD"
+        elif "experiencia comprovada" in normal:
+            qualifier_label = "EXPERIENCIA COMPROVADA"
+        parts = [
+            _clean_table_cell(part)
+            for part in re.split(r"\s{2,}", line.strip())
+            if _clean_table_cell(part)
+        ]
+        if len(parts) < 7:
+            continue
+        record = _make_brasilia_table_record(
+            row_number=len(records) + 1,
+            title=parts[0], location=parts[1], quantity=parts[2],
+            salary=parts[3], benefits=parts[4], qualifier=parts[5],
+            education=parts[6], qualifier_label=qualifier_label,
+            municipality=municipality, state=state, source_url=source_url,
+            source_publication_date=source_publication_date, panel_date=panel_date,
+        )
+        if record:
+            records.append(record)
+        if len(records) >= MAX_RECORDS:
+            break
+    return records
+
+
+_DF_LOCALITY_SUFFIXES = (
+    "LOCAL DE TRABALHO NÃO FIXO.",
+    "PONTE ALTA NORTE (GAMA)",
+    "NOVA COLINA (SOBRADINHO)",
+    "REGIAO DOS LAGOS (SOBRADINH",
+    "SETOR DE POSTOS E MOTEIS NO",
+    "SETOR HABITACIONAL MESTRE D",
+    "SETOR HABITACIONAL VICENTE",
+    "SETOR RESIDENCIAL MESTRE D",
+    "SETOR DE HABITACOES INDIVID",
+    "AREA DE DESENVOLVIMENTO ECO",
+    "ZONA INDUSTRIAL (GUARA)",
+    "RECANTO DAS EMAS",
+    "TAGUATINGA NORTE",
+    "TAGUATINGA SUL",
+    "CEILANDIA NORTE",
+    "CEILANDIA SUL",
+    "RIACHO FUNDO II",
+    "CRUZEIRO VELHO",
+    "SAMAMBAIA SUL",
+    "ASA NORTE",
+    "ASA SUL",
+    "PLANALTINA",
+    "SOBRADINHO",
+    "TAGUATINGA",
+    "AREAL",
+    "AREA OCTOGONAL",
+)
+
+
+def _parse_brasilia_compact_rows(
+    text: str, municipality: str, state: str, source_url: str,
+    source_publication_date: str | None, panel_date: str | None,
+) -> list[dict]:
+    """Fallback para extração de PDF que concatena as células de cada linha."""
+    records = []
+    qualifier_label = "EXPERIENCIA_OU_PCD_NAO_CONFIRMADO"
+    locations = sorted(_DF_LOCALITY_SUFFIXES, key=len, reverse=True)
+    for line in (text or "").splitlines():
+        normal_line = _normalise_city_name(line)
+        if "pcd" in normal_line:
+            qualifier_label = "PCD"
+        elif "experiencia comprovada" in normal_line:
+            qualifier_label = "EXPERIENCIA COMPROVADA"
+        clean = _clean_table_cell(line)
+        salary_match = re.search(r"R\$\s*[\d.]+,\d{2}", clean, re.I)
+        if not salary_match:
+            continue
+        prefix = clean[:salary_match.start()].strip()
+        suffix = clean[salary_match.end():].strip()
+        quantity_match = re.search(r"\b(\d{1,4})\s*$", prefix)
+        if not quantity_match:
+            continue
+        title_and_location = prefix[:quantity_match.start()].strip()
+        title = location = None
+        for candidate in locations:
+            match = re.search(re.escape(candidate) + r"\s*$", title_and_location, re.I)
+            if match:
+                title = title_and_location[:match.start()].strip()
+                location = title_and_location[match.start():].strip()
+                break
+        if not title or not location:
+            continue
+        tail_match = re.match(
+            r"^(?P<benefits>\+?\s*BENEF[IÍ]CIOS?)?\s*"
+            r"(?P<qualifier>SIM|NÃO|NAO)\s+(?P<education>.+)$",
+            suffix, re.I,
+        )
+        if not tail_match:
+            continue
+        record = _make_brasilia_table_record(
+            row_number=len(records) + 1,
+            title=title,
+            location=location,
+            quantity=quantity_match.group(1),
+            salary=salary_match.group(0),
+            benefits=tail_match.group("benefits") or "",
+            qualifier=tail_match.group("qualifier"),
+            education=tail_match.group("education"),
+            qualifier_label=qualifier_label,
+            municipality=municipality,
+            state=state,
+            source_url=source_url,
+            source_publication_date=source_publication_date,
+            panel_date=panel_date,
+        )
+        if record:
+            records.append(record)
+        if len(records) >= MAX_RECORDS:
+            break
+    return records
+
+
+def _parse_brasilia_vertical_cells(
+    text: str, municipality: str, state: str, source_url: str,
+    source_publication_date: str | None, panel_date: str | None,
+) -> list[dict]:
+    """Lê PDFs em que o extrator entrega uma célula da tabela por linha."""
+    lines = [_clean_table_cell(line) for line in (text or "").splitlines()]
+    lines = [line for line in lines if line]
+    salary_indexes = [
+        index for index, line in enumerate(lines)
+        if re.search(r"^R\$\s*[\d.]+,\d{2}$", line, re.I)
+    ]
+    records = []
+    previous_row_end = 0
+    for salary_index in salary_indexes[:MAX_RECORDS]:
+        quantity_index = None
+        for candidate in range(salary_index - 1, max(previous_row_end - 1, salary_index - 5), -1):
+            if re.fullmatch(r"\d{1,4}", lines[candidate]):
+                quantity_index = candidate
+                break
+        if quantity_index is None:
+            continue
+
+        qualifier_index = None
+        for candidate in range(salary_index + 1, min(len(lines), salary_index + 5)):
+            if lines[candidate].upper().replace("Ã", "A") in {"SIM", "NAO", "NÃO"}:
+                qualifier_index = candidate
+                break
+        if qualifier_index is None:
+            continue
+        education_index = qualifier_index + 1
+        while education_index < len(lines) and _is_table_heading_line(lines[education_index]):
+            education_index += 1
+        if education_index >= len(lines):
+            continue
+
+        before = [
+            line for line in lines[previous_row_end:quantity_index]
+            if not _is_table_heading_line(line)
+        ]
+        if len(before) < 2:
+            previous_row_end = education_index + 1
+            continue
+        title = " ".join(before[:-1])
+        location = before[-1]
+        benefit_parts = [
+            line for line in lines[salary_index + 1:qualifier_index]
+            if "benef" in _normalise_city_name(line)
+        ]
+        benefits = " ".join(benefit_parts)
+        label_context = " ".join(lines[max(0, quantity_index - 20):quantity_index])
+        qualifier_label = _qualifier_label_from_context(label_context)
+        record = _make_brasilia_table_record(
+            row_number=len(records) + 1,
+            title=title, location=location, quantity=lines[quantity_index],
+            salary=lines[salary_index], benefits=benefits,
+            qualifier=lines[qualifier_index], education=lines[education_index],
+            qualifier_label=qualifier_label, municipality=municipality,
+            state=state, source_url=source_url,
+            source_publication_date=source_publication_date, panel_date=panel_date,
+        )
+        if record:
+            records.append(record)
+        previous_row_end = education_index + 1
+        if len(records) >= MAX_RECORDS:
+            break
+    return records
+
+
+def _extract_brasilia_table_records(
+    text: str, municipality: str, state: str, source_url: str, *,
+    source_publication_date: str | None = None,
+) -> list[dict]:
+    """Extrai linhas da tabela oficial da Agência Brasília sem inventar código.
+
+    O PDF não fornece código individual por vaga. Cada linha recebe apenas um
+    identificador interno sintético e permanece em revisão. Os nomes da coluna
+    CIDADE são localidades/regiões de trabalho, não confirmação de município.
+    """
+    if not isinstance(text, str) or not text.strip():
+        return []
+    normal = _normalise_city_name(text)
+    if "vagas atualizadas em" not in normal or not (
+        "quantidade" in normal and "salario" in normal and
+        ("cidade" in normal or "local de trabalho" in normal)
+    ):
+        return []
+    panel_date = extract_panel_reference_date(text)
+    parsers = (
+        _parse_brasilia_pipe_rows,
+        _parse_brasilia_spaced_rows,
+        _parse_brasilia_compact_rows,
+        _parse_brasilia_vertical_cells,
+    )
+    best = []
+    for parser in parsers:
+        records = parser(
+            text, municipality, state, source_url,
+            source_publication_date, panel_date,
+        )
+        if len(records) > len(best):
+            best = records
+        if len(best) >= MAX_RECORDS:
+            break
+    # PDFs desta fonte não trazem códigos, então o número da linha é apenas local.
+    for index, record in enumerate(best, start=1):
+        record["source_row_number"] = index
+        record["source_row_id"] = f"DF-ROW-{index:03d}"
+    return best
+
+
 def extract_panel_vacancy_records(
     text: str, municipality: str, state: str, source_url: str, *,
     source_publication_date: str | None = None,
 ) -> list[dict]:
-    """Separa códigos de sete dígitos e aplica contexto de localidade do painel.
-
-    Quando o cabeçalho identifica explicitamente município/UF, a evidência é
-    herdada pelas vagas sem cidade própria. Um município divergente citado no
-    corpo da vaga prevalece e não é classificado como vaga da cidade do painel.
-    """
+    """Extrai registros de painéis por código (FGTAS) ou por tabela (DF)."""
     if not isinstance(text, str) or not text.strip():
         return []
     matches = list(re.finditer(r"(?<!\d)(\d{7})\s*[-–—]\s*", text))
     if not matches:
-        return []
+        return _extract_brasilia_table_records(
+            text, municipality, state, source_url,
+            source_publication_date=source_publication_date,
+        )
+
     records, seen = [], set()
     panel_date = extract_panel_reference_date(text)
     header_evidence = _panel_header_evidence(text, municipality, state)
@@ -526,20 +915,35 @@ def read_official_panel_pdf(
             "final_url": fetched.get("final_url"),
             "error": "pdf_text_not_extracted", "records": [],
         }
+
+    source_url = fetched.get("final_url") or url
+    normal_text = parsed["text"]
     records = extract_panel_vacancy_records(
-        parsed["text"], municipality, state, fetched.get("final_url") or url,
+        normal_text, municipality, state, source_url,
         source_publication_date=source_publication_date,
     )
-    panel_date = extract_panel_reference_date(parsed["text"])
+    chosen_text = normal_text
+    layout_text = parsed.get("layout_text") or ""
+    if layout_text and layout_text != normal_text:
+        layout_records = extract_panel_vacancy_records(
+            layout_text, municipality, state, source_url,
+            source_publication_date=source_publication_date,
+        )
+        if len(layout_records) > len(records):
+            records = layout_records
+            chosen_text = layout_text
+
+    panel_date = extract_panel_reference_date(chosen_text)
     panel_date_status, panel_age = assess_panel_reference_date(panel_date, today=today)
     return {
         "status": "fetched",
         "extraction_status": "fetched_with_records" if records else "fetched_zero_records",
         "url": url,
-        "final_url": fetched.get("final_url"),
+        "final_url": source_url,
         "redirects_followed": fetched.get("redirects_followed", 0),
         "parser": parsed.get("parser"),
         "pages_read": parsed.get("pages_read"),
+        "text_mode": "layout" if chosen_text == layout_text and layout_text else "plain",
         "source_publication_date": source_publication_date,
         "panel_reference_date": panel_date,
         "panel_reference_date_status": panel_date_status,
@@ -547,5 +951,5 @@ def read_official_panel_pdf(
         "vacancy_records_count": len(records),
         "vacancy_records_sample": records[:5],
         "records": records,
-        "text": parsed["text"],
+        "text": chosen_text,
     }
