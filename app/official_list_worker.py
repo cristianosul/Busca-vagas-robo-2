@@ -196,6 +196,69 @@ def _date_hint(value: str) -> date:
     return date.min
 
 
+def _source_trust_metadata(
+    source_url: str,
+    document_url: str,
+    publication_date: str | None,
+    *,
+    stale_after_days: int = DEFAULT_STALE_AFTER_DAYS,
+    today: date | None = None,
+) -> tuple[dict, list[str]]:
+    """Classifica origem, atualidade documental e disponibilidade separadamente.
+
+    Só classifica como origem governamental quando a página de origem e o PDF
+    final usam HTTPS em domínio .gov.br. Isso não confirma vaga individual ativa.
+    """
+    official_origin = bool(
+        official_source_host(source_url)
+        and official_source_host(document_url)
+    )
+    origin_status = (
+        "official_government_domain" if official_origin else "unverified"
+    )
+
+    reference = today or date.today()
+    parsed_date = None
+    if isinstance(publication_date, str) and publication_date.strip():
+        try:
+            parsed_date = date.fromisoformat(publication_date.strip()[:10])
+        except ValueError:
+            parsed_date = None
+
+    if parsed_date is None:
+        freshness_status = "unknown"
+    elif parsed_date > reference:
+        freshness_status = "future"
+    elif (reference - parsed_date).days > stale_after_days:
+        freshness_status = "stale"
+    else:
+        freshness_status = "current"
+
+    metadata = {
+        "source_origin_status": origin_status,
+        "document_freshness_status": freshness_status,
+        "availability_status": "not_confirmed",
+    }
+    if official_origin:
+        warnings = [
+            "Origem governamental confirmada: página e PDF final usam HTTPS em domínio .gov.br; isso confirma a origem, não a disponibilidade da vaga."
+        ]
+    else:
+        warnings = [
+            "Origem governamental não confirmada pelos endereços da página e do PDF final; validar a origem antes de elevar a confiança institucional."
+        ]
+    warnings.append(
+        "Disponibilidade atual não confirmada: o documento informa a oportunidade na data indicada, mas não garante que a vaga continue aberta neste momento."
+    )
+    if freshness_status == "unknown":
+        warnings.append("Data de publicação não identificada ou inválida; atualidade não confirmada.")
+    elif freshness_status == "future":
+        warnings.append("Data de publicação futura em relação à data da análise; conferir o documento original.")
+    elif freshness_status == "stale":
+        warnings.append("Documento fora da janela de atualidade configurada; consultar uma lista mais recente.")
+    return metadata, warnings
+
+
 def _load_discoveries(scan_limit: int) -> list[dict]:
     with connect() as conn:
         rows = execute(
@@ -353,6 +416,17 @@ def run_worker(
                         )
                         continue
                     listing_payload = listing.to_dict()
+                    trust_metadata, trust_warnings = _source_trust_metadata(
+                        source_url,
+                        fetched.final_url,
+                        listing.publication_date,
+                        stale_after_days=stale_after_days,
+                    )
+                    listing_payload.update(trust_metadata)
+                    listing_payload["warnings"] = [
+                        *(listing_payload.get("warnings") or []),
+                        *trust_warnings,
+                    ]
                     listing_payload["municipality_name"] = target_city
                     listing_payload["state"] = target_state
                     saved = save_official_vacancy_listing(
