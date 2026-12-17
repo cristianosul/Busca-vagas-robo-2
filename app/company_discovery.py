@@ -348,7 +348,7 @@ def _validate_public_dns(
     resolver.lifetime = min(3.0, remaining)
 
     addresses = set()
-    successful_responses = 0
+    query_failures = []
 
     for record_type in ("A", "AAAA"):
         remaining = _remaining_time(deadline)
@@ -366,18 +366,19 @@ def _validate_public_dns(
                 "O domínio não possui endereço DNS válido."
             ) from exc
 
-        except dns.resolver.NoNameservers as exc:
-            raise ValueError(
-                "Não foi possível validar o endereço DNS."
-            ) from exc
+        except dns.resolver.NoNameservers:
+            # Uma família pode falhar temporariamente enquanto a outra
+            # ainda oferece um endereço público validável.
+            query_failures.append((record_type, "nameservers"))
+            continue
 
-        except dns.exception.Timeout as exc:
-            raise ValueError(
-                "A consulta DNS excedeu o tempo limite."
-            ) from exc
+        except dns.exception.Timeout:
+            # Uma resposta pública válida da outra família é suficiente.
+            # Sem qualquer IP obtido, o domínio continua sendo recusado.
+            query_failures.append((record_type, "timeout"))
+            continue
 
         except dns.resolver.NoAnswer:
-            successful_responses += 1
             continue
 
         except Exception as exc:
@@ -388,12 +389,20 @@ def _validate_public_dns(
         if answers.rrset is None:
             continue
 
-        successful_responses += 1
-
         for answer in answers:
             addresses.add(str(answer))
 
-    if successful_responses == 0 or not addresses:
+    if not addresses:
+        if any(kind == "timeout" for _, kind in query_failures):
+            raise ValueError(
+                "A consulta DNS excedeu o tempo limite e nenhum endereço "
+                "IP pôde ser validado."
+            )
+        if query_failures:
+            raise ValueError(
+                "Não foi possível validar o endereço DNS: nenhum servidor "
+                "respondeu e nenhum endereço IP pôde ser validado."
+            )
         raise ValueError(
             "O domínio não possui endereço DNS válido."
         )
