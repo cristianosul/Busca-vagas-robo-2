@@ -188,12 +188,40 @@ def _request_once(
 
     try:
         ips = _validate_public_dns(host, deadline)
-        response = _send_to_validated_ips(client, url, host, ips, deadline)
-    except (ValueError, TimeoutError) as exc:
-        raise JobPageFetchError(str(exc), code="dns_or_connection_validation") from exc
-    except httpx.HTTPError as exc:
-        raise JobPageFetchError("Não foi possível conectar ao domínio validado.", code="network_error") from exc
+    except TimeoutError as exc:
+        raise JobPageFetchError(
+            "A validação DNS excedeu o tempo limite.",
+            code="dns_timeout",
+        ) from exc
+    except ValueError as exc:
+        raise JobPageFetchError(
+            str(exc),
+            code="dns_validation_failed",
+        ) from exc
 
+    try:
+        response = _send_to_validated_ips(client, url, host, ips, deadline)
+    except TimeoutError as exc:
+        raise JobPageFetchError(
+            "O tempo limite foi excedido ao conectar ao IP público validado.",
+            code="connection_timeout",
+        ) from exc
+    except ValueError as exc:
+        raise JobPageFetchError(
+            str(exc),
+            code="connection_validation_failed",
+        ) from exc
+    except httpx.TimeoutException as exc:
+        raise JobPageFetchError(
+            "A conexão com o IP público validado excedeu o tempo limite.",
+            code="connection_timeout",
+        ) from exc
+    except httpx.HTTPError as exc:
+        raise JobPageFetchError(
+            "Não foi possível conectar ao domínio validado.",
+            code="network_error",
+        ) from exc
+        
     try:
         status = response.status_code
         headers = {key.lower(): value for key, value in response.headers.items()}
