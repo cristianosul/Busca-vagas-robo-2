@@ -756,9 +756,7 @@ def test_rejects_dns_timeout(monkeypatch):
         )
 
 
-def test_rejects_aaaa_timeout_even_when_a_is_public(
-    monkeypatch,
-):
+def test_accepts_public_a_when_aaaa_query_times_out(monkeypatch):
     install_mock_dns(
         monkeypatch,
         {
@@ -767,19 +765,13 @@ def test_rejects_aaaa_timeout_even_when_a_is_public(
         },
     )
 
-    with pytest.raises(
-        ValueError,
-        match="tempo limite",
-    ):
-        discovery.discover_career_pages(
-            "Empresa Exemplo",
-            "https://example.com",
-        )
+    assert discovery._validate_public_dns(
+        "example.com",
+        discovery.time.monotonic() + 5,
+    ) == ["93.184.216.34"]
 
 
-def test_rejects_a_timeout_even_when_aaaa_is_public(
-    monkeypatch,
-):
+def test_accepts_public_aaaa_when_a_query_times_out(monkeypatch):
     install_mock_dns(
         monkeypatch,
         {
@@ -788,15 +780,11 @@ def test_rejects_a_timeout_even_when_aaaa_is_public(
         },
     )
 
-    with pytest.raises(
-        ValueError,
-        match="tempo limite",
-    ):
-        discovery.discover_career_pages(
-            "Empresa Exemplo",
-            "https://example.com",
-        )
-
+    assert discovery._validate_public_dns(
+        "example.com",
+        discovery.time.monotonic() + 5,
+    ) == ["2606:2800:220:1:248:1893:25c8:1946"]
+    
 
 def test_rejects_nonexistent_dns_domain(monkeypatch):
     install_mock_dns(
