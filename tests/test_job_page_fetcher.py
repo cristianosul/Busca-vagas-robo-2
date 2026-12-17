@@ -258,7 +258,40 @@ def test_dns_validation_failure_is_wrapped(monkeypatch):
             fetcher.monotonic() + 10,
             max_bytes=100,
         )
-    assert exc.value.code == "dns_or_connection_validation"
+    assert exc.value.code == "dns_validation_failed"
+
+
+def test_dns_timeout_is_reported_separately(monkeypatch):
+    monkeypatch.setattr(
+        fetcher,
+        "_validate_public_dns",
+        lambda *args: (_ for _ in ()).throw(TimeoutError("DNS timeout")),
+    )
+    with pytest.raises(fetcher.JobPageFetchError) as exc:
+        fetcher._request_once(
+            httpx.Client(),
+            "https://example.com/job",
+            fetcher.monotonic() + 10,
+            max_bytes=100,
+        )
+    assert exc.value.code == "dns_timeout"
+
+
+def test_connection_timeout_is_reported_separately(monkeypatch):
+    monkeypatch.setattr(fetcher, "_validate_public_dns", lambda *args: PUBLIC_IPS)
+    monkeypatch.setattr(
+        fetcher,
+        "_send_to_validated_ips",
+        lambda *args: (_ for _ in ()).throw(httpx.ConnectTimeout("offline")),
+    )
+    with pytest.raises(fetcher.JobPageFetchError) as exc:
+        fetcher._request_once(
+            httpx.Client(),
+            "https://example.com/job",
+            fetcher.monotonic() + 10,
+            max_bytes=100,
+        )
+    assert exc.value.code == "connection_timeout"
 
 
 def test_request_failure_is_wrapped(monkeypatch):
