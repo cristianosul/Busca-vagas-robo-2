@@ -1,37 +1,21 @@
-name: Extração manual de listas oficiais — Robô 2
+name: Extração manual de listas oficiais — Robô 2 (D5 isolado)
 
 on:
   workflow_dispatch:
-    inputs:
-      source_limit:
-        description: "Quantidade máxima de páginas oficiais para analisar (1 a 20)"
-        required: true
-        default: "3"
-        type: string
-      max_documents_per_source:
-        description: "Quantidade máxima de PDFs por página oficial (1 a 5)"
-        required: true
-        default: "1"
-        type: string
-      stale_after_days:
-        description: "Janela de atualidade do documento em dias (1 a 90)"
-        required: true
-        default: "14"
-        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: robo2-listas-oficiais-manual
+  group: robo2-listas-oficiais-d5-controlado
   cancel-in-progress: false
 
 jobs:
-  official-lists:
+  official-lists-d5:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
-      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      DATABASE_URL: ${{ secrets.DATABASE_URL_D5 }}
       PUBLISHING_ENABLED: "false"
       PYTHONUNBUFFERED: "1"
 
@@ -49,43 +33,24 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Validar configuração e limites
-        env:
-          SOURCE_LIMIT: ${{ inputs.source_limit }}
-          MAX_DOCUMENTS_PER_SOURCE: ${{ inputs.max_documents_per_source }}
-          STALE_AFTER_DAYS: ${{ inputs.stale_after_days }}
+      - name: Validar ambiente isolado D5
         run: |
           if [ -z "$DATABASE_URL" ]; then
-            echo "::error::DATABASE_URL não configurada."
+            echo "::error::O segredo DATABASE_URL_D5 não está configurado."
             exit 1
           fi
           if [ "$PUBLISHING_ENABLED" != "false" ]; then
             echo "::error::A publicação precisa permanecer desativada."
             exit 1
           fi
-          python - <<'PY'
-          import os
-          limits = {
-              "SOURCE_LIMIT": 20,
-              "MAX_DOCUMENTS_PER_SOURCE": 5,
-              "STALE_AFTER_DAYS": 90,
-          }
-          for name, maximum in limits.items():
-              value = os.environ[name]
-              if not value.isdigit() or not 1 <= int(value) <= maximum:
-                  raise SystemExit(f"{name} precisa ser inteiro entre 1 e {maximum}.")
-          print("Configuração validada; credenciais não serão exibidas.")
-          print("Publicação automática: DESATIVADA.")
-          PY
+          echo "Segredo D5 presente; valor oculto."
+          echo "Limites fixos: 1 fonte oficial e no máximo 1 PDF."
+          echo "Candidatas e publicação permanecem desativadas."
 
-      - name: Extrair somente listas oficiais
-        env:
-          SOURCE_LIMIT: ${{ inputs.source_limit }}
-          MAX_DOCUMENTS_PER_SOURCE: ${{ inputs.max_documents_per_source }}
-          STALE_AFTER_DAYS: ${{ inputs.stale_after_days }}
+      - name: Extrair no máximo 1 fonte oficial e 1 PDF
         run: |
           python -m app.official_list_worker \
-            --source-limit "$SOURCE_LIMIT" \
-            --max-documents-per-source "$MAX_DOCUMENTS_PER_SOURCE" \
-            --stale-after-days "$STALE_AFTER_DAYS" \
+            --source-limit 1 \
+            --max-documents-per-source 1 \
+            --stale-after-days 14 \
             --log-level INFO
