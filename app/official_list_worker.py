@@ -131,9 +131,25 @@ def _is_official_list_discovery(source: dict) -> bool:
         "download das vagas",
     )
     has_fgtas_sine_signal = "fgtas" in folded and "sine" in folded
+
+    # Alguns portais oficiais publicam a tabela de vagas em um endpoint de
+    # documento (ex.: /documents/d/guest/...) sem a extensão .pdf.
+    # Só aceitamos esse formato quando o próprio snippet expõe os cabeçalhos
+    # típicos da tabela; o domínio .gov.br, a UF e os termos de vagas continuam
+    # sendo exigidos pelas verificações acima.
+    document_path = (urlsplit(url).path or "").lower()
+    has_official_vacancy_table = (
+        (
+            document_path.endswith(".pdf")
+            or "/documents/d/guest/" in document_path
+        )
+        and all(term in folded for term in ("vaga", "cidade", "quantidade", "salario"))
+    )
+
     return has_state_context and has_vacancy_terms and (
         any(cue in folded for cue in strong_list_cues)
         or has_fgtas_sine_signal
+        or has_official_vacancy_table
     )
 
 
