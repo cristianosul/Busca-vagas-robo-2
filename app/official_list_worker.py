@@ -309,7 +309,11 @@ def _load_discoveries(scan_limit: int) -> list[dict]:
 def _source_documents(source: dict, *, max_documents: int) -> list[tuple[str, str]]:
     source_url = source["normalized_url"]
     path = (urlsplit(source_url).path or "").lower()
-    if path.endswith(".pdf"):
+    # Alguns portais (como a Agência Brasília) servem o PDF diretamente em
+    # endpoints documentais sem extensão .pdf. Nesses casos, não tente ler
+    # o endereço como HTML: use o leitor de PDF, que valida MIME e assinatura.
+    is_direct_document_endpoint = "/documents/d/guest/" in path
+    if path.endswith(".pdf") or is_direct_document_endpoint:
         return [(source_url, source.get("result", {}).get("title", "PDF oficial"))]
     page = fetch_job_page(source_url)
     links = _pdf_links(page.html, page.final_url)
