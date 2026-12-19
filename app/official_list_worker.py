@@ -21,6 +21,7 @@ from app.job_page_fetcher import fetch_job_page, fetch_job_pdf
 from app.discovery_quality import UF_NAMES
 from app.national_discovery import load_brazilian_municipalities
 from app.official_job_lists import (
+    OfficialVacancyListing,
     listing_key,
     official_source_host,
     parse_official_vacancy_pdf,
@@ -321,6 +322,127 @@ def _source_documents(source: dict, *, max_documents: int) -> list[tuple[str, st
     return links[:max_documents]
 
 
+
+def _parse_brasilia_six_column_pdf(
+    pdf_bytes: bytes,
+    *,
+    source_url: str,
+    document_url: str,
+    state: str,
+    source_name: str,
+    stale_after_days: int,
+) -> list[OfficialVacancyListing]:
+    """Lê o formato oficial da Agência Brasília: vaga, cidade, quantidade,
+    salário, experiência comprovada e escolaridade.
+
+    A coluna CIDADE contém regiões administrativas/local de trabalho do DF,
+    não municípios IBGE. Por isso o município permanece Brasília e a região
+    é guardada em workplace. Só ativa com cabeçalho completo e linhas validadas.
+    """
+    if state.upper() != "DF" or not official_source_host(source_url) or not official_source_host(document_url):
+        return []
+    try:
+        import io
+        import pdfplumber
+        from pypdf import PdfReader
+        with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
+            tables_by_page = [page.extract_tables() or [] for page in pdf.pages]
+        reader = PdfReader(io.BytesIO(pdf_bytes), strict=False)
+        full_text = "\n".join(page.extract_text() or "" for page in reader.pages)
+    except Exception as exc:
+        logger.debug("Leitura da tabela DF não disponível: %s", str(exc)[:160])
+        return []
+
+    folded_header = ("vaga", "cidade", "quantidade", "salario", "experiencia comprovada", "escolaridade")
+    header_found = False
+    rows: list[tuple[str, str, int, str, str, str]] = []
+    seen: set[tuple] = set()
+    for page_tables in tables_by_page:
+        for table in page_tables:
+            for raw_row in table or []:
+                cells = [re.sub(r"\s+", " ", str(value or "")).strip() for value in raw_row]
+                folded = [_fold(value).strip(" :.") for value in cells]
+                if len(cells) >= 6 and all(
+                    any(expected in cell for cell in folded)
+                    for expected in folded_header
+                ):
+                    header_found = True
+                    continue
+                if not header_found or len(cells) < 6:
+                    continue
+                title, workplace, quantity_raw, salary, experience, education = cells[:6]
+                quantity_match = re.fullmatch(r"\s*(\d{1,4})\s*", quantity_raw)
+                experience_folded = _fold(experience).strip()
+                if (
+                    not title or len(title) < 3 or not workplace
+                    or not quantity_match or not re.search(r"R\$\s*[\d.]+,\d{2}", salary)
+                    or experience_folded not in {"sim", "nao"}
+                    or not education or len(education) < 3
+                ):
+                    continue
+                quantity = int(quantity_match.group(1))
+                if not 1 <= quantity <= 10_000:
+                    continue
+                key = (_fold(title), _fold(workplace), quantity, _fold(salary), experience_folded, _fold(education))
+                if key in seen:
+                    continue
+                seen.add(key)
+                rows.append((title, workplace, quantity, salary, experience, education))
+                if len(rows) > 5000:
+                    raise ValueError("PDF excede o limite de registros por documento.")
+
+    if not header_found or not rows:
+        return []
+
+    publication = None
+    date_match = re.search(r"vagas\s+atualizadas\s+em\s+(\d{2})/(\d{2})/(20\d{2})", _fold(full_text))
+    if date_match:
+        try:
+            publication = date(int(date_match.group(3)), int(date_match.group(2)), int(date_match.group(1)))
+        except ValueError:
+            publication = None
+    if publication is None:
+        date_match = re.search(r"(?<!\d)(\d{2})[./-](\d{2})[./-](20\d{2})(?!\d)", document_url)
+        if date_match:
+            try:
+                publication = date(int(date_match.group(3)), int(date_match.group(2)), int(date_match.group(1)))
+            except ValueError:
+                publication = None
+    today = date.today()
+    stale = bool(publication and publication <= today and (today - publication).days > stale_after_days)
+    status = "stale" if stale else "review"
+    output = []
+    for title, workplace, quantity, salary, experience, education in rows:
+        warnings = [
+            "Origem em documento oficial do Governo do Distrito Federal.",
+            "A coluna Cidade representa região administrativa/local de trabalho, não município IBGE.",
+            "O documento não identifica necessariamente a empresa contratante nem fornece link individual de candidatura.",
+            "Disponibilidade atual não confirmada; registro mantido em revisão, sem candidata ou publicação.",
+        ]
+        if publication is None:
+            warnings.append("Data de atualização não identificada; atualidade não confirmada.")
+        elif stale:
+            warnings.append("Documento fora da janela de atualidade configurada; consultar lista mais recente.")
+        output.append(OfficialVacancyListing(
+            municipality_name="Brasília",
+            state="DF",
+            title=title[:500],
+            quantity=quantity,
+            workplace=workplace[:500],
+            contract_type=None,
+            salary=salary[:200],
+            education=education[:200],
+            experience=experience[:100],
+            publication_date=publication.isoformat() if publication else None,
+            source_name=(source_name or "Agência Brasília")[:150],
+            source_url=source_url,
+            document_url=document_url,
+            status=status,
+            warnings=tuple(warnings),
+        ))
+    return output
+
+
 def _municipalities_by_state() -> dict[str, set[str]]:
     """Índice local do IBGE para impedir atribuição de UF por suposição."""
     index: dict[str, set[str]] = {}
@@ -406,18 +528,28 @@ def run_worker(
         for document_url, _label in documents:
             try:
                 fetched = fetch_job_pdf(document_url)
-                listings = parse_official_vacancy_pdf(
+                source_name = (
+                    source.get("result", {}).get("title")
+                    if isinstance(source.get("result"), dict)
+                    else None
+                ) or (urlsplit(source_url).hostname or "Fonte oficial")
+                listings = _parse_brasilia_six_column_pdf(
                     fetched.content,
                     source_url=source_url,
                     document_url=fetched.final_url,
                     state=state,
-                    source_name=(
-                        source.get("result", {}).get("title")
-                        if isinstance(source.get("result"), dict)
-                        else None
-                    ) or (urlsplit(source_url).hostname or "Fonte oficial"),
+                    source_name=source_name,
                     stale_after_days=stale_after_days,
                 )
+                if not listings:
+                    listings = parse_official_vacancy_pdf(
+                        fetched.content,
+                        source_url=source_url,
+                        document_url=fetched.final_url,
+                        state=state,
+                        source_name=source_name,
+                        stale_after_days=stale_after_days,
+                    )
                 summary.documents_processed += 1
                 for listing in listings:
                     inferred_location = _infer_workplace_municipality(listing, municipality_index)
