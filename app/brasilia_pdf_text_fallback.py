@@ -9,8 +9,10 @@ import re
 import unicodedata
 
 
-# Regiões administrativas oficiais do DF e localidades recorrentes na coluna
-# CIDADE dos painéis de vagas. A lista não inclui municípios de outros estados.
+# Regiões administrativas, setores e localidades que aparecem explicitamente
+# na coluna CIDADE dos painéis da Agência Brasília. Algumas descrições vêm
+# abreviadas/truncadas no texto extraído do PDF; elas são mantidas literalmente
+# para reconhecer essas linhas sem aceitar localidades arbitrárias.
 _DF_WORKPLACES = (
     "CEILANDIA NORTE", "CEILANDIA SUL", "ASA NORTE", "ASA SUL",
     "SAMAMBAIA NORTE", "SAMAMBAIA SUL", "TAGUATINGA NORTE",
@@ -29,6 +31,18 @@ _DF_WORKPLACES = (
     "ESTRUTURAL", "JARDIM BOTANICO", "VICENTE PIRES", "FERCAL",
     "SOL NASCENTE", "ARAPOANGA", "AGUA QUENTE", "AGUAS CLARAS",
     "BRASILIA", "SIA",
+    # Localidades adicionais observadas no PDF oficial de 10/12/2026.
+    "LOCAL DE TRABALHO NAO FIXO",
+    "AREA DE DESENVOLVIMENTO ECO",
+    "SETOR HABITACIONAL MESTRE D",
+    "SETOR HABITACIONAL VICENTE",
+    "AREAL",
+    "PONTE ALTA NORTE (GAMA)",
+    "SETOR RESIDENCIAL MESTRE D",
+    "ZONA INDUSTRIAL (GUARA)",
+    "REGIAO DOS LAGOS (SOBRADINH",
+    "SETOR DE HABITACOES INDIVID",
+    "NOVA COLINA (SOBRADINHO)",
 )
 
 # Valores escolares conhecidos do painel. A extração é intencionalmente
