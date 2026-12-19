@@ -26,6 +26,7 @@ from app.official_job_lists import (
     official_source_host,
     parse_official_vacancy_pdf,
 )
+from app.brasilia_pdf_text_fallback import parse_brasilia_six_column_text
 from app.repository import connect, execute, init_db, save_official_vacancy_listing
 
 logger = logging.getLogger("official_list_worker")
@@ -322,7 +323,6 @@ def _source_documents(source: dict, *, max_documents: int) -> list[tuple[str, st
     return links[:max_documents]
 
 
-
 def _parse_brasilia_six_column_pdf(
     pdf_bytes: bytes,
     *,
@@ -347,8 +347,18 @@ def _parse_brasilia_six_column_pdf(
         from pypdf import PdfReader
         with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
             tables_by_page = [page.extract_tables() or [] for page in pdf.pages]
+            pdfplumber_text = "\n".join(page.extract_text() or "" for page in pdf.pages)
         reader = PdfReader(io.BytesIO(pdf_bytes), strict=False)
-        full_text = "\n".join(page.extract_text() or "" for page in reader.pages)
+        reader_text = "\n".join(page.extract_text() or "" for page in reader.pages)
+        # A extração que contém os cabeçalhos é preferida. Em empate, usamos
+        # aquela com maior quantidade de texto legível.
+        full_text = max(
+            (reader_text, pdfplumber_text),
+            key=lambda value: (
+                all(term in _fold(value) for term in ("vaga", "cidade", "quantidade", "salario", "escolaridade")),
+                len(value.strip()),
+            ),
+        )
     except Exception as exc:
         logger.debug("Leitura da tabela DF não disponível: %s", str(exc)[:160])
         return []
@@ -390,6 +400,23 @@ def _parse_brasilia_six_column_pdf(
                 rows.append((title, workplace, quantity, salary, experience, education))
                 if len(rows) > 5000:
                     raise ValueError("PDF excede o limite de registros por documento.")
+
+    # Alguns PDFs têm texto legível, mas não expõem uma tabela estruturada a
+    # pdfplumber.extract_tables(). O fallback valida os seis campos e deduplica.
+    text_rows = parse_brasilia_six_column_text(full_text)
+    for title, workplace, quantity, salary, experience, education in text_rows:
+        key = (
+            _fold(title), _fold(workplace), quantity, _fold(salary),
+            _fold(experience), _fold(education),
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        rows.append((title, workplace, quantity, salary, experience, education))
+        if len(rows) > 5000:
+            raise ValueError("PDF excede o limite de registros por documento.")
+    if text_rows:
+        header_found = True
 
     if not header_found or not rows:
         return []
