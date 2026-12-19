@@ -11,21 +11,27 @@ def test_brasilia_six_column_table_is_read_as_brasilia_workplace(monkeypatch):
         ["AUXILIAR ADMINISTRATIVO", "ASA SUL", "9", "R$ 1.621,00 + BENEFÍCIOS", "NÃO", "MÉDIO COMPLETO"],
         ["LINHA INVÁLIDA", "ASA SUL", "muitas", "R$ 1.000,00", "NÃO", "MÉDIO"],
     ]
+
     class FakePdf:
-        pages = [SimpleNamespace(extract_tables=lambda: [table])]
+        pages = [SimpleNamespace(
+            extract_tables=lambda: [table],
+            extract_text=lambda: "Vagas atualizadas em 10/12/2026",
+        )]
+
         def __enter__(self):
             return self
+
         def __exit__(self, *_args):
             return False
 
-    fake_pdfplumber = SimpleNamespace(open=lambda _stream: FakePdf())
-
     class FakeReader:
         def __init__(self, *_args, **_kwargs):
-            self.pages = [SimpleNamespace(extract_text=lambda: "Vagas atualizadas em 10/12/2026")]
+            self.pages = [SimpleNamespace(
+                extract_text=lambda: "Vagas atualizadas em 10/12/2026"
+            )]
             self.is_encrypted = False
 
-    monkeypatch.setitem(sys.modules, "pdfplumber", fake_pdfplumber)
+    monkeypatch.setitem(sys.modules, "pdfplumber", SimpleNamespace(open=lambda _stream: FakePdf()))
     monkeypatch.setitem(sys.modules, "pypdf", SimpleNamespace(PdfReader=FakeReader))
 
     listings = worker._parse_brasilia_six_column_pdf(
