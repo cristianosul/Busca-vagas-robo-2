@@ -16,6 +16,7 @@ jobs:
     timeout-minutes: 5
     env:
       DATABASE_URL: ${{ secrets.DATABASE_URL_D5 }}
+      PUBLISHING_ENABLED: "false"
       PYTHONUNBUFFERED: "1"
     steps:
       - name: Baixar repositório
@@ -34,6 +35,10 @@ jobs:
           set -euo pipefail
           if [ -z "$DATABASE_URL" ]; then
             echo "::error::O segredo DATABASE_URL_D5 não está configurado."
+            exit 1
+          fi
+          if [ "$PUBLISHING_ENABLED" != "false" ]; then
+            echo "::error::A publicação precisa permanecer desativada."
             exit 1
           fi
           python - <<'PY'
