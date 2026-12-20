@@ -261,3 +261,32 @@ def test_register_municipality_batch_handles_ibge_failure(
     assert response.status_code == 503
     assert "IBGE" in response.json()["detail"]
   
+
+
+def test_national_municipality_progress_endpoint(
+    municipality_client, admin_headers, monkeypatch
+):
+    expected = {
+        "registered_municipalities": 5571,
+        "registered_batches": 93,
+        "completed": 363,
+        "pending": 5208,
+        "running": 0,
+        "failed": 0,
+        "last_registered_batch": 92,
+        "next_batch": {
+            "batch_index": 6,
+            "status": "pending",
+            "total": 60,
+            "pending": 57,
+            "running": 0,
+            "completed": 3,
+            "failed": 0,
+        },
+    }
+    monkeypatch.setattr(main, "get_national_progress", lambda: expected)
+    response = municipality_client.get(
+        "/admin/municipalities/progress", headers=admin_headers
+    )
+    assert response.status_code == 200
+    assert response.json() == expected

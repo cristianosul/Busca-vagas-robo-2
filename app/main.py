@@ -32,6 +32,7 @@ from app.search_engine import (
 from app.municipality_scheduler import (
     init_municipality_scheduler,
     get_current_batch,
+    get_national_progress,
     get_batch_progress,
     list_batch_municipalities,
     register_municipality_batch,
@@ -604,6 +605,25 @@ def inspect_company_career_pages(
         raise HTTPException(
             status_code=502,
             detail="Não foi possível inspecionar o site informado.",
+        )
+
+
+@app.get("/admin/municipalities/progress")
+def national_municipality_progress(
+    x_admin_token: str | None = Header(
+        default=None,
+        alias="X-Admin-Token",
+    ),
+):
+    # Consulta o progresso real nacional e o próximo lote a processar.
+    require_source_admin(x_admin_token)
+    try:
+        return get_national_progress()
+    except Exception:
+        logger.exception("Erro ao consultar progresso nacional municipal")
+        raise HTTPException(
+            status_code=500,
+            detail="Não foi possível consultar o progresso nacional.",
         )
 
 

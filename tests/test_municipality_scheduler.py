@@ -989,3 +989,55 @@ def test_register_batch_rejects_invalid_state_characters(
             0,
             [municipality("4305108", state=state)],
         )
+
+
+def test_national_progress_separates_registered_and_next_batch(scheduler_db):
+    scheduler_db.register_municipality_batch(
+        0,
+        [
+            municipality("4305108", "Caxias do Sul"),
+            municipality("4314902", "Porto Alegre"),
+        ],
+    )
+    claimed = claim(scheduler_db, 0)
+    scheduler_db.mark_municipality_completed(
+        claimed["municipality_code"], claimed["lease_token"]
+    )
+    scheduler_db.register_municipality_batch(
+        1, [municipality("4304605", "Canoas")]
+    )
+
+    progress = scheduler_db.get_national_progress()
+    assert progress == {
+        "registered_municipalities": 3,
+        "registered_batches": 2,
+        "completed": 1,
+        "pending": 2,
+        "running": 0,
+        "failed": 0,
+        "last_registered_batch": 1,
+        "next_batch": {
+            "batch_index": 0,
+            "status": "pending",
+            "total": 2,
+            "pending": 1,
+            "running": 0,
+            "completed": 1,
+            "failed": 0,
+        },
+    }
+
+
+def test_national_progress_returns_no_next_batch_when_finished(scheduler_db):
+    scheduler_db.register_municipality_batch(
+        0, [municipality("4305108", "Caxias do Sul")]
+    )
+    claimed = claim(scheduler_db, 0)
+    scheduler_db.mark_municipality_completed(
+        claimed["municipality_code"], claimed["lease_token"]
+    )
+    progress = scheduler_db.get_national_progress()
+    assert progress["completed"] == 1
+    assert progress["pending"] == 0
+    assert progress["running"] == 0
+    assert progress["next_batch"] is None

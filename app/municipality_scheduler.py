@@ -161,6 +161,54 @@ def get_current_batch():
     return row["current_batch"] if row else None
 
 
+
+def get_national_progress():
+    # Progresso real da fila, separado do último lote cadastrado.
+    with _scheduler_db_session() as conn:
+        totals = execute(conn, "SELECT COUNT(*) AS total, "
+            "SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending, "
+            "SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END) AS running, "
+            "SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed, "
+            "SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed, "
+            "COUNT(DISTINCT batch_index) AS registered_batches "
+            "FROM municipality_discovery").fetchone()
+        state = execute(conn, "SELECT current_batch FROM municipality_scheduler_state "
+            "WHERE state_id = 1").fetchone()
+        batches = execute(conn, "SELECT batch_index, COUNT(*) AS total, "
+            "SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending, "
+            "SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END) AS running, "
+            "SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed, "
+            "SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed "
+            "FROM municipality_discovery GROUP BY batch_index ORDER BY batch_index").fetchall()
+
+    next_batch = None
+    for row in batches:
+        pending = row["pending"] or 0
+        running = row["running"] or 0
+        if pending > 0 or running > 0:
+            next_batch = {
+                "batch_index": row["batch_index"],
+                "status": "pending" if pending > 0 else "in_progress",
+                "total": row["total"] or 0,
+                "pending": pending,
+                "running": running,
+                "completed": row["completed"] or 0,
+                "failed": row["failed"] or 0,
+            }
+            break
+
+    return {
+        "registered_municipalities": totals["total"] or 0,
+        "registered_batches": totals["registered_batches"] or 0,
+        "completed": totals["completed"] or 0,
+        "pending": totals["pending"] or 0,
+        "running": totals["running"] or 0,
+        "failed": totals["failed"] or 0,
+        "last_registered_batch": state["current_batch"] if state else None,
+        "next_batch": next_batch,
+    }
+
+
 def get_batch_progress(batch_index: int):
     batch_index = _validate_batch_index(batch_index)
     with _scheduler_db_session() as conn:
