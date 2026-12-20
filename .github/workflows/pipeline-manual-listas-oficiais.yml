@@ -33,8 +33,9 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Validar ambiente isolado D5
+      - name: Validar ambiente e endpoint D5 isolado
         run: |
+          set -euo pipefail
           if [ -z "$DATABASE_URL" ]; then
             echo "::error::O segredo DATABASE_URL_D5 não está configurado."
             exit 1
@@ -43,7 +44,18 @@ jobs:
             echo "::error::A publicação precisa permanecer desativada."
             exit 1
           fi
-          echo "Segredo D5 presente; valor oculto."
+          python - <<'PY'
+          import os
+          from urllib.parse import urlparse
+          host = urlparse(os.environ["DATABASE_URL"]).hostname
+          allowed = {
+              "ep-silent-haze-bet40v1t.c-9.us-east-2.aws.neon.tech",
+              "ep-silent-haze-bet40v1t-pooler.c-9.us-east-2.aws.neon.tech",
+          }
+          if host not in allowed:
+              raise SystemExit("DATABASE_URL_D5 não aponta para o endpoint conhecido do branch D5.")
+          print("Endpoint D5 confirmado; nenhum segredo foi exibido.")
+          PY
           echo "Limites fixos: 1 fonte oficial e no máximo 1 PDF."
           echo "Candidatas e publicação permanecem desativadas."
 
