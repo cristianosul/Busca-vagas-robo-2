@@ -1,8 +1,13 @@
-name: Pipeline manual de extração e triagem — Robô 2
+name: Pipeline manual de extração e triagem — Robô 2 (D5 isolado)
 
 on:
   workflow_dispatch:
     inputs:
+      confirm_d5_write:
+        description: "Confirmo a gravação controlada de extrações e candidatas em revisão no branch D5"
+        required: true
+        default: false
+        type: boolean
       extraction_batch_size:
         description: "Quantidade máxima de páginas para ler (1 a 100)"
         required: true
@@ -28,7 +33,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: robo2-pipeline-manual-extracao-triagem
+  group: robo2-pipeline-manual-extracao-triagem-d5
   cancel-in-progress: false
 
 jobs:
@@ -36,7 +41,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
-      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      DATABASE_URL: ${{ secrets.DATABASE_URL_D5 }}
       PUBLISHING_ENABLED: "false"
       PYTHONUNBUFFERED: "1"
 
@@ -54,15 +59,21 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Validar configuração e limites
+      - name: Validar autorização, destino D5 e limites
         env:
+          CONFIRM_D5_WRITE: ${{ inputs.confirm_d5_write }}
           EXTRACTION_BATCH_SIZE: ${{ inputs.extraction_batch_size }}
           EXTRACTION_ENQUEUE_LIMIT: ${{ inputs.extraction_enqueue_limit }}
           TRIAGE_BATCH_SIZE: ${{ inputs.triage_batch_size }}
           TRIAGE_ENQUEUE_LIMIT: ${{ inputs.triage_enqueue_limit }}
         run: |
+          set -euo pipefail
+          if [ "$CONFIRM_D5_WRITE" != "true" ]; then
+            echo "::error::Execução bloqueada. Marque confirm_d5_write somente quando autorizar esta gravação no D5."
+            exit 1
+          fi
           if [ -z "$DATABASE_URL" ]; then
-            echo "::error::DATABASE_URL não configurada."
+            echo "::error::O segredo DATABASE_URL_D5 não está configurado."
             exit 1
           fi
           if [ "$PUBLISHING_ENABLED" != "false" ]; then
@@ -71,6 +82,14 @@ jobs:
           fi
           python - <<'PY'
           import os
+          from urllib.parse import urlparse
+          host = urlparse(os.environ["DATABASE_URL"]).hostname
+          allowed = {
+              "ep-silent-haze-bet40v1t.c-9.us-east-2.aws.neon.tech",
+              "ep-silent-haze-bet40v1t-pooler.c-9.us-east-2.aws.neon.tech",
+          }
+          if host not in allowed:
+              raise SystemExit("DATABASE_URL_D5 não aponta para o endpoint conhecido do branch D5.")
           limits = {
               "EXTRACTION_BATCH_SIZE": 100,
               "EXTRACTION_ENQUEUE_LIMIT": 5000,
@@ -81,11 +100,11 @@ jobs:
               value = os.environ[name]
               if not value.isdigit() or not 1 <= int(value) <= maximum:
                   raise SystemExit(f"{name} precisa ser inteiro entre 1 e {maximum}.")
-          print("Configuração validada; credenciais não serão exibidas.")
-          print("Publicação automática: DESATIVADA.")
+          print("Destino D5 e autorização manual confirmados; credenciais ocultas.")
+          print("A publicação automática continua desativada.")
           PY
 
-      - name: Extrair páginas elegíveis
+      - name: Extrair páginas elegíveis no D5
         env:
           BATCH_SIZE: ${{ inputs.extraction_batch_size }}
           ENQUEUE_LIMIT: ${{ inputs.extraction_enqueue_limit }}
@@ -95,7 +114,7 @@ jobs:
             --enqueue-limit "$ENQUEUE_LIMIT" \
             --log-level INFO
 
-      - name: Criar candidatas somente para revisão humana
+      - name: Criar candidatas somente para revisão humana no D5
         env:
           BATCH_SIZE: ${{ inputs.triage_batch_size }}
           ENQUEUE_LIMIT: ${{ inputs.triage_enqueue_limit }}
