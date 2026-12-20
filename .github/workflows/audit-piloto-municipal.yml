@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     env:
-      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      DATABASE_URL: ${{ secrets.DATABASE_URL_D5 }}
       PYTHONUNBUFFERED: "1"
     steps:
       - name: Baixar repositório
@@ -29,13 +29,25 @@ jobs:
       - name: Instalar dependências
         run: pip install -r requirements.txt
 
-      - name: Validar configuração
+      - name: Validar configuração e branch D5
         run: |
+          set -euo pipefail
           if [ -z "$DATABASE_URL" ]; then
-            echo "::error::DATABASE_URL não configurada."
+            echo "::error::O segredo DATABASE_URL_D5 não está configurado."
             exit 1
           fi
-          echo "Banco configurado; segredo não será exibido."
+          python - <<'PY'
+          import os
+          from urllib.parse import urlparse
+          host = urlparse(os.environ["DATABASE_URL"]).hostname
+          allowed = {
+              "ep-silent-haze-bet40v1t.c-9.us-east-2.aws.neon.tech",
+              "ep-silent-haze-bet40v1t-pooler.c-9.us-east-2.aws.neon.tech",
+          }
+          if host not in allowed:
+              raise SystemExit("DATABASE_URL não aponta para o endpoint conhecido do branch D5.")
+          print("Endpoint D5 confirmado; nenhum segredo foi exibido.")
+          PY
 
-      - name: Ler e exibir descobertas do piloto
+      - name: Ler e exibir descobertas do piloto (SELECT somente)
         run: python -m app.municipality_pilot_audit
