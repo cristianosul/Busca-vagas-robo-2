@@ -72,6 +72,7 @@ jobs:
 
       - name: Validar configuração de publicação e buscadores
         run: |
+          set -euo pipefail
           test "$PUBLISHING_ENABLED" = "false"
           if [ "${{ inputs.operation }}" != "register_all" ]; then
             if [ -z "$TAVILY_API_KEY" ] && [ -z "$EXA_API_KEY" ] && [ -z "$FIRECRAWL_API_KEY" ]; then
@@ -80,12 +81,29 @@ jobs:
             fi
           fi
 
-      - name: Validar banco somente para operações persistidas
+      - name: Validar destino D5 para operações persistidas
         if: ${{ inputs.operation == 'register_all' || inputs.operation == 'run_next' }}
         env:
-          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL_D5 }}
         run: |
-          test -n "$DATABASE_URL" || (echo "DATABASE_URL não configurada" && exit 1)
+          set -euo pipefail
+          if [ -z "$DATABASE_URL" ]; then
+            echo "::error::O segredo DATABASE_URL_D5 não está configurado."
+            exit 1
+          fi
+          python - <<'PY'
+          import os
+          from urllib.parse import urlparse
+          host = urlparse(os.environ["DATABASE_URL"]).hostname
+          allowed = {
+              "ep-silent-haze-bet40v1t.c-9.us-east-2.aws.neon.tech",
+              "ep-silent-haze-bet40v1t-pooler.c-9.us-east-2.aws.neon.tech",
+          }
+          if host not in allowed:
+              raise SystemExit("DATABASE_URL_D5 não aponta para o endpoint conhecido do branch D5.")
+          print("Endpoint D5 confirmado; nenhum segredo foi exibido.")
+          PY
+          echo "O workflow nacional persistido ficará restrito ao branch D5."
 
       - name: Piloto de cinco regiões — somente leitura
         if: ${{ inputs.operation == 'pilot' }}
@@ -95,19 +113,44 @@ jobs:
           FIRECRAWL_MAX_CALLS_PER_RUN: "15"
         run: python -m app.municipality_pilot
 
-      - name: Registrar os 5.571 municípios — operação explícita
+      - name: Registrar os 5.571 municípios — operação explícita no D5
         if: ${{ inputs.operation == 'register_all' }}
         env:
-          DATABASE_URL: ${{ secrets.DATABASE_URL }}
-        run: python -m app.national_collection --register-all
+          DATABASE_URL: ${{ secrets.DATABASE_URL_D5 }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os
+          from urllib.parse import urlparse
+          host = urlparse(os.environ["DATABASE_URL"]).hostname
+          allowed = {
+              "ep-silent-haze-bet40v1t.c-9.us-east-2.aws.neon.tech",
+              "ep-silent-haze-bet40v1t-pooler.c-9.us-east-2.aws.neon.tech",
+          }
+          if host not in allowed:
+              raise SystemExit("DATABASE_URL_D5 não aponta para o endpoint conhecido do branch D5.")
+          PY
+          python -m app.national_collection --register-all
 
-      - name: Pesquisar próximo lote — tetos separados por provedor
+      - name: Pesquisar próximo lote — somente no D5 e com orçamento limitado
         if: ${{ inputs.operation == 'run_next' }}
         env:
-          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL_D5 }}
           EXA_MAX_CALLS_PER_RUN: ${{ inputs.max_queries }}
           FIRECRAWL_MAX_CALLS_PER_RUN: ${{ inputs.max_queries }}
         run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os
+          from urllib.parse import urlparse
+          host = urlparse(os.environ["DATABASE_URL"]).hostname
+          allowed = {
+              "ep-silent-haze-bet40v1t.c-9.us-east-2.aws.neon.tech",
+              "ep-silent-haze-bet40v1t-pooler.c-9.us-east-2.aws.neon.tech",
+          }
+          if host not in allowed:
+              raise SystemExit("DATABASE_URL_D5 não aponta para o endpoint conhecido do branch D5.")
+          PY
           python -m app.national_collection \
             --run-next \
             --max-municipalities "${{ inputs.max_municipalities }}" \
