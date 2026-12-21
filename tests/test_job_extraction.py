@@ -400,3 +400,27 @@ def test_deduplicates_identical_jobs_without_identifier_or_job_url():
     assert jobs[0].title == "Analista"
     assert jobs[0].description == "Analisar relatórios financeiros."
     assert jobs[0].location == "Caxias do Sul"
+
+
+def test_extracts_inline_requirements_from_continuous_description():
+    html = '<script type="application/ld+json">' + json.dumps({
+        "@type": "JobPosting",
+        "title": "Estagiário(a) de Produção",
+        "description": (
+            "Principais atribuições: acompanhar indicadores. "
+            "Requisitos obrigatórios: cursando ensino superior "
+            "a partir do 5º período em Logística ou Engenharia. "
+            "Requisitos desejáveis (diferencial): conhecimento de Excel. "
+            "Competências desejadas: organização e comunicação. "
+            "Benefícios: refeitório gratuito."
+        ),
+    }) + "</script>"
+
+    job = extract_jobs_from_html(html, PAGE_URL)[0]
+
+    assert job.requirements is not None
+    assert "cursando ensino superior" in job.requirements
+    assert "conhecimento de Excel" in job.requirements
+    assert "Benefícios" not in job.requirements
+    assert "refeitório gratuito" not in job.requirements
+
