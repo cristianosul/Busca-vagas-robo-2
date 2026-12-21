@@ -1,5 +1,4 @@
-
-name: Retomada controlada — lote municipal D5 (1 município)
+name: Retomada controlada — lote municipal D5 (3 municípios)
 
 on:
   workflow_dispatch:
@@ -13,16 +12,16 @@ concurrency:
 
 jobs:
   collect-one:
-    name: Pesquisar um município no próximo lote pendente
+    name: Pesquisar três municípios no próximo lote pendente
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
       DATABASE_URL: ${{ secrets.DATABASE_URL_D5 }}
       EXA_API_KEY: ${{ secrets.EXA_API_KEY }}
       FIRECRAWL_API_KEY: ${{ secrets.FIRECRAWL_API_KEY }}
-      EXA_MAX_CALLS_PER_RUN: "2"
-      FIRECRAWL_MAX_CALLS_PER_RUN: "2"
-      SEARCH_MAX_TOTAL_CALLS_PER_RUN: "2"
+      EXA_MAX_CALLS_PER_RUN: "6"
+      FIRECRAWL_MAX_CALLS_PER_RUN: "6"
+      SEARCH_MAX_TOTAL_CALLS_PER_RUN: "6"
       PUBLISHING_ENABLED: "false"
       PYTHONUNBUFFERED: "1"
 
@@ -69,16 +68,16 @@ jobs:
               raise SystemExit("DATABASE_URL_D5 não aponta para o endpoint D5 autorizado.")
           if os.getenv("PUBLISHING_ENABLED", "").lower() != "false":
               raise SystemExit("Publicação precisa permanecer desativada.")
-          if os.getenv("SEARCH_MAX_TOTAL_CALLS_PER_RUN") != "2":
-              raise SystemExit("O teto global precisa permanecer em duas chamadas.")
-          print("D5 confirmado; publicação desativada; teto global de duas chamadas; Tavily não habilitado.")
+          if os.getenv("SEARCH_MAX_TOTAL_CALLS_PER_RUN") != "6":
+              raise SystemExit("O teto global precisa permanecer em seis chamadas.")
+          print("D5 confirmado; publicação desativada; teto global de seis chamadas; Tavily não habilitado.")
           PY
 
-      - name: Pesquisar somente um município
+      - name: Pesquisar somente três municípios
         run: |
           set -euo pipefail
           python -m app.national_collection \
             --run-next \
-            --max-municipalities 1 \
-            --max-queries 2 \
+            --max-municipalities 3 \
+            --max-queries 6 \
             --limit-per-query 3
