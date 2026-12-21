@@ -1,4 +1,4 @@
-name: D5 — extração isolada da descoberta 2314
+name: D5 — extração isolada da descoberta 2214
 
 on:
   workflow_dispatch:
@@ -6,7 +6,7 @@ on:
       discovery_result_id:
         description: "ID único autorizado para esta extração isolada"
         required: true
-        default: "2314"
+        default: "2214"
         type: string
 
 permissions:
@@ -18,7 +18,7 @@ concurrency:
 
 jobs:
   extract-one:
-    name: Extrair somente a descoberta 2314 no branch Neon D5
+    name: Extrair somente a descoberta 2214 no branch Neon D5
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
@@ -46,8 +46,8 @@ jobs:
         run: |
           set -euo pipefail
           test "$PUBLISHING_ENABLED" = "false"
-          test "$DISCOVERY_RESULT_ID" = "2314" || {
-            echo "::error::Este piloto está restrito à descoberta 2314, autorizada para extração isolada."
+          test "$DISCOVERY_RESULT_ID" = "2214" || {
+            echo "::error::Este piloto está restrito à descoberta 2214, autorizada para extração isolada."
             exit 1
           }
           test -n "$DATABASE_URL" || {
@@ -66,7 +66,7 @@ jobs:
           if host not in allowed:
               raise SystemExit("DATABASE_URL_D5 não aponta para o endpoint conhecido do branch D5.")
           print("Branch D5 confirmado; o segredo não será exibido.")
-          print("Alvo único: descoberta 2314. Publicação: DESATIVADA.")
+          print("Alvo único: descoberta 2214. Publicação: DESATIVADA.")
           PY
 
       - name: Testar uma única página, sem triagem
