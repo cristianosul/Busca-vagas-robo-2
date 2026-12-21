@@ -1,0 +1,40 @@
+name: Teste somente leitura - vaga Grupo Iquine 2214
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  leitura-publica:
+    name: Ler páginas públicas sem banco de dados
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      DATABASE_URL: ""
+      NEON_DATABASE_URL: ""
+      PUBLISHING_ENABLED: "false"
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - name: Baixar repositório
+        uses: actions/checkout@v4
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Instalar somente o cliente HTTP
+        run: python -m pip install "httpx>=0.27,<1.0"
+
+      - name: Confirmar execução sem credenciais ou gravações
+        run: |
+          set -euo pipefail
+          test -z "$DATABASE_URL"
+          test -z "$NEON_DATABASE_URL"
+          test "$PUBLISHING_ENABLED" = "false"
+          echo "Sem DATABASE_URL, sem segredo Neon e publicação desativada."
+
+      - name: Consultar e extrair páginas públicas
+        run: python scripts/teste_leitura_publica_2214.py
