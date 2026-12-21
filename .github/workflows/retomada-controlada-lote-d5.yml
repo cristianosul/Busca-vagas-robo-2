@@ -1,0 +1,84 @@
+
+name: Retomada controlada — lote municipal D5 (1 município)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: robo2-national-collection
+  cancel-in-progress: false
+
+jobs:
+  collect-one:
+    name: Pesquisar um município no próximo lote pendente
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      DATABASE_URL: ${{ secrets.DATABASE_URL_D5 }}
+      EXA_API_KEY: ${{ secrets.EXA_API_KEY }}
+      FIRECRAWL_API_KEY: ${{ secrets.FIRECRAWL_API_KEY }}
+      EXA_MAX_CALLS_PER_RUN: "2"
+      FIRECRAWL_MAX_CALLS_PER_RUN: "2"
+      SEARCH_MAX_TOTAL_CALLS_PER_RUN: "2"
+      PUBLISHING_ENABLED: "false"
+      PYTHONUNBUFFERED: "1"
+
+    steps:
+      - name: Baixar repositório
+        uses: actions/checkout@v4
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Instalar dependências
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Validar provedor, publicação e destino D5
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$PUBLISHING_ENABLED" = "false"
+
+          if [ -z "$EXA_API_KEY" ] && [ -z "$FIRECRAWL_API_KEY" ]; then
+            echo "::error::Configure EXA_API_KEY ou FIRECRAWL_API_KEY. Tavily não será usada."
+            exit 1
+          fi
+
+          if [ -z "$DATABASE_URL" ]; then
+            echo "::error::DATABASE_URL_D5 não está configurada."
+            exit 1
+          fi
+
+          python - <<'PY'
+          import os
+          from urllib.parse import urlparse
+
+          host = urlparse(os.environ["DATABASE_URL"]).hostname
+          allowed = {
+              "ep-silent-haze-bet40v1t.c-9.us-east-2.aws.neon.tech",
+              "ep-silent-haze-bet40v1t-pooler.c-9.us-east-2.aws.neon.tech",
+          }
+          if host not in allowed:
+              raise SystemExit("DATABASE_URL_D5 não aponta para o endpoint D5 autorizado.")
+          if os.getenv("PUBLISHING_ENABLED", "").lower() != "false":
+              raise SystemExit("Publicação precisa permanecer desativada.")
+          if os.getenv("SEARCH_MAX_TOTAL_CALLS_PER_RUN") != "2":
+              raise SystemExit("O teto global precisa permanecer em duas chamadas.")
+          print("D5 confirmado; publicação desativada; teto global de duas chamadas; Tavily não habilitado.")
+          PY
+
+      - name: Pesquisar somente um município
+        run: |
+          set -euo pipefail
+          python -m app.national_collection \
+            --run-next \
+            --max-municipalities 1 \
+            --max-queries 2 \
+            --limit-per-query 3
