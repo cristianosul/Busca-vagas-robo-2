@@ -6,7 +6,14 @@ from __future__ import annotations
 
 import json
 import sys
+from pathlib import Path
 from urllib.parse import urlparse
+
+# Ao executar scripts/arquivo.py, o Python coloca scripts/ no sys.path.
+# Incluímos explicitamente a raiz do repositório para localizar o pacote app/.
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 import httpx
 
@@ -45,33 +52,20 @@ def fetch_page(client: httpx.Client, page: dict) -> tuple[str, str, int]:
 
 def summarize(job) -> dict:
     return {
-        "title": job.title,
-        "company": job.company,
-        "company_hint": job.company_hint,
-        "location": job.location,
-        "mode": job.mode,
-        "employment_type": job.employment_type,
-        "date_posted": job.date_posted,
-        "valid_through": job.valid_through,
-        "requirements": job.requirements,
-        "application_urls": list(job.application_urls),
-        "extraction_method": job.extraction_method,
-        "structured_data_found": job.structured_data_found,
-        "missing_fields": list(job.missing_fields),
-        "warnings": list(job.warnings),
-        "page_url": job.page_url,
-        "canonical_url": job.canonical_url,
-        "job_url": job.job_url,
+        "title": job.title, "company": job.company, "company_hint": job.company_hint,
+        "location": job.location, "mode": job.mode, "employment_type": job.employment_type,
+        "date_posted": job.date_posted, "valid_through": job.valid_through,
+        "requirements": job.requirements, "application_urls": list(job.application_urls),
+        "extraction_method": job.extraction_method, "structured_data_found": job.structured_data_found,
+        "missing_fields": list(job.missing_fields), "warnings": list(job.warnings),
+        "page_url": job.page_url, "canonical_url": job.canonical_url, "job_url": job.job_url,
     }
 
 
 def main() -> int:
     results = []
     failures = 0
-    headers = {
-        "User-Agent": "BuscaVagasReadOnlyAudit/1.0 (+public job page validation)",
-        "Accept": "text/html,application/xhtml+xml",
-    }
+    headers = {"User-Agent": "BuscaVagasReadOnlyAudit/1.0 (+public job page validation)", "Accept": "text/html,application/xhtml+xml"}
     timeout = httpx.Timeout(25.0, connect=10.0)
     limits = httpx.Limits(max_connections=2, max_keepalive_connections=1)
     with httpx.Client(headers=headers, timeout=timeout, limits=limits, follow_redirects=True) as client:
@@ -80,32 +74,14 @@ def main() -> int:
             try:
                 html, final_url, status = fetch_page(client, page)
                 jobs = extract_jobs_from_html(html, final_url, page["company_hint"])
-                item.update({
-                    "http_status": status,
-                    "final_url": final_url,
-                    "html_bytes": len(html.encode("utf-8", errors="replace")),
-                    "jobs_found": len(jobs),
-                    "jobs": [summarize(job) for job in jobs],
-                    "result": "ok" if jobs else "no_jobposting_detected",
-                })
+                item.update({"http_status": status, "final_url": final_url, "html_bytes": len(html.encode("utf-8", errors="replace")), "jobs_found": len(jobs), "jobs": [summarize(job) for job in jobs], "result": "ok" if jobs else "no_jobposting_detected"})
                 if not jobs:
                     failures += 1
-            except Exception as exc:  # report one page failure without hiding the other
+            except Exception as exc:
                 failures += 1
                 item.update({"result": "error", "error": f"{type(exc).__name__}: {exc}"})
             results.append(item)
-
-    report = {
-        "test": "public_read_only_extraction_2214",
-        "database_access": False,
-        "database_url_configured": False,
-        "publishing_enabled": False,
-        "candidate_creation": False,
-        "writes_performed": False,
-        "pages_checked": len(PAGES),
-        "failures": failures,
-        "results": results,
-    }
+    report = {"test": "public_read_only_extraction_2214", "database_access": False, "database_url_configured": False, "publishing_enabled": False, "candidate_creation": False, "writes_performed": False, "pages_checked": len(PAGES), "failures": failures, "results": results}
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0 if failures == 0 else 1
 
