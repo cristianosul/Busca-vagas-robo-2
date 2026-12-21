@@ -278,14 +278,40 @@ def _resolve_candidate_url(href: str, page_url: str) -> str | None:
 def _requirements_from_description(description: str | None) -> str | None:
     if not description:
         return None
-    # Preserve a requirements subsection when the publisher labels one.
-    match = re.search(
-        r"(?is)(?:^|\n)\s*(?:requisitos|qualifica[cç][õo]es|requirements|qualifications)\s*:?\s*\n?(.*?)(?=\n\s*(?:responsabilidades|benef[ií]cios|sobre a empresa|about us|responsibilities|benefits)\s*:|$)",
-        description,
+
+    # Reconhece títulos mesmo quando aparecem no meio de um texto contínuo.
+    heading = re.compile(
+        r"(?i)(?:^|[\n.!?]\s*|\s+)"
+        r"(requisitos(?:\s+obrigat[oó]rios|\s+desej[aá]veis)?"
+        r"|qualifica[cç][õo]es|requirements|qualifications)"
+        r"(?:\s*\([^)]{0,100}\))?\s*:"
     )
-    if match:
-        return match.group(1).strip()[:MAX_DESCRIPTION_CHARS] or None
-    return None
+    section_end = re.compile(
+        r"(?i)(?:^|[\n.!?]\s*|\s+)"
+        r"(compet[eê]ncias(?:\s+desejadas)?|"
+        r"benef[ií]cios|"
+        r"jornada(?:\s+de\s+trabalho)?|"
+        r"responsabilidades|"
+        r"principais atribui[cç][õo]es|"
+        r"sobre a empresa|about us|responsibilities|benefits)"
+        r"\s*:"
+    )
+
+    matches = list(heading.finditer(description))
+    if not matches:
+        return None
+
+    sections = []
+    for match in matches:
+        start = match.end()
+        end_match = section_end.search(description, start)
+        end = end_match.start() if end_match else len(description)
+        content = description[start:end].strip(" \n\t:;.-")
+        if content:
+            sections.append(content)
+
+    result = "\n".join(sections).strip()
+    return result[:MAX_DESCRIPTION_CHARS] or None
 
 
 def _requirements_from_job(job: dict[str, Any], description: str | None) -> str | None:
