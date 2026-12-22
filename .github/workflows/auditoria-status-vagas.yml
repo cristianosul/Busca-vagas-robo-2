@@ -9,6 +9,10 @@ on:
         type: choice
         options:
           - grupo_iquine_2214
+          - grupo_zelo_2314
+          - randstad_2275
+          - yamaha_curriculum_2234
+          - sine_mg_painel_2309
 
 permissions:
   contents: read
