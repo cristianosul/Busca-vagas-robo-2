@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "description": "Verificação direta e somente leitura de uma única rota pública exata de metadados do relatório SINE-MG. Sem navegador, sem scripts de terceiros, sem consulta de dados e sem leitura do corpo.",
+  "targets": {
+    "sine_mg_public_powerbi": {
+      "reference": "discovery_2309",
+      "title": "Painel de Vagas do SINE - Minas Gerais",
+      "publisher": "Governo de Minas Gerais / SEDESE",
+      "source_page": "https://www.social.mg.gov.br/trabalho-e-emprego/mercado-de-trabalho/sine/painel-de-vagas-do-sine",
+      "endpoint": "https://wabi-brazil-south-b-primary-api.analysis.windows.net/public/reports/87c59407-9ce3-46a1-b354-11284dbb3dab/modelsAndExploration",
+      "allowed_host": "wabi-brazil-south-b-primary-api.analysis.windows.net",
+      "allowed_path": "/public/reports/87c59407-9ce3-46a1-b354-11284dbb3dab/modelsAndExploration",
+      "max_requests": 2,
+      "note": "HEAD primeiro; GET somente se HEAD retornar 405 ou 501. O corpo de GET não será consumido. Redirecionamentos são bloqueados."
+    }
+  }
+}
