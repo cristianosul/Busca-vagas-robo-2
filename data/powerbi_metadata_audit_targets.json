@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "description": "Auditoria pública e estritamente somente leitura do endpoint de metadados do painel SINE-MG. Somente duas rotas HTTPS exatas e GET/HEAD são permitidos. Nenhum POST ou corpo de resposta é lido.",
+  "targets": {
+    "sine_mg_public_powerbi": {
+      "reference": "discovery_2309",
+      "title": "Painel de Vagas do SINE - Minas Gerais",
+      "publisher": "Governo de Minas Gerais / SEDESE",
+      "source_page": "https://www.social.mg.gov.br/trabalho-e-emprego/mercado-de-trabalho/sine/painel-de-vagas-do-sine",
+      "dashboard_url": "https://app.powerbi.com/view?r=eyJrIjoiODdjNTk0MDctOWNlMy00NmExLWIzNTQtMTEyODRkYmIzZGFiIiwidCI6ImMwZTY1MzllLThjZGUtNDZlNy1hOTc4LWI1YTNmZTlmMGMzOSJ9",
+      "allowed_routes": [
+        {
+          "host": "app.powerbi.com",
+          "path": "/view",
+          "methods": ["GET", "HEAD"],
+          "purpose": "Carregamento da página pública do visualizador"
+        },
+        {
+          "host": "wabi-brazil-south-b-primary-api.analysis.windows.net",
+          "path": "/public/reports/87c59407-9ce3-46a1-b354-11284dbb3dab/modelsAndExploration",
+          "methods": ["GET", "HEAD"],
+          "purpose": "Verificar disponibilidade de metadados públicos do relatório; não ler o corpo"
+        }
+      ],
+      "max_metadata_requests": 3,
+      "scope_note": "Somente status HTTP e cabeçalhos técnicos da rota exata de metadados. Todo POST, querydata, outro caminho ou outro host é bloqueado. Nenhum corpo de resposta, linha de vaga, filtro, formulário, banco ou credencial é lido."
+    }
+  }
+}
