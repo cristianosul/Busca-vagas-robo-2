@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "description": "Alvo público oficial do SINE/MG. A primeira etapa permite somente GET/HEAD ao domínio do visualizador Power BI; todas as demais origens e todos os métodos de escrita são bloqueados.",
+  "targets": {
+    "sine_mg_public_powerbi": {
+      "reference": "discovery_2309",
+      "title": "Painel de Vagas do SINE - Minas Gerais",
+      "publisher": "Governo de Minas Gerais / SEDESE",
+      "source_page": "https://www.social.mg.gov.br/trabalho-e-emprego/mercado-de-trabalho/sine/painel-de-vagas-do-sine",
+      "dashboard_url": "https://app.powerbi.com/view?r=eyJrIjoiODdjNTk0MDctOWNlMy00NmExLWIzNTQtMTEyODRkYmIzZGFiIiwidCI6ImMwZTY1MzllLThjZGUtNDZlNy1hOTc4LWI1YTNmZTlmMGMzOSJ9",
+      "allowed_hosts": [
+        "app.powerbi.com"
+      ],
+      "scope_note": "Inventário técnico de carregamento do visualizador público. Não extrai conjuntos de dados, não envia consultas POST, não interage com filtros e não confirma vagas individuais."
+    }
+  }
+}
