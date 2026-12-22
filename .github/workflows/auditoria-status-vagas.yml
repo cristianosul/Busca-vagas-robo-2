@@ -1,0 +1,53 @@
+name: Auditoria pública de status de vagas (somente leitura)
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_id:
+        description: "Alvo previamente autorizado no manifesto"
+        required: true
+        type: choice
+        options:
+          - grupo_iquine_2214
+
+permissions:
+  contents: read
+
+jobs:
+  auditoria-publica:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      DATABASE_URL: ""
+      NEON_DATABASE_URL: ""
+      PUBLISHING_ENABLED: "false"
+      PYTHONUNBUFFERED: "1"
+      TARGET_ID: ${{ inputs.target_id }}
+
+    steps:
+      - name: Baixar repositório
+        uses: actions/checkout@v4
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Instalar dependências isoladas da auditoria
+        run: |
+          python -m pip install "pytest>=8,<9" "playwright>=1.50,<2.0"
+          python -m playwright install --with-deps chromium
+
+      - name: Confirmar ambiente sem banco e sem publicação
+        run: |
+          set -euo pipefail
+          test -z "$DATABASE_URL"
+          test -z "$NEON_DATABASE_URL"
+          test "$PUBLISHING_ENABLED" = "false"
+          echo "Banco ausente; Neon não configurado; publicação desativada."
+
+      - name: Testar regras de classificação
+        run: python -m pytest tests/test_vacancy_status_rules.py -q
+
+      - name: Auditar página pública autorizada
+        run: python scripts/auditar_status_vaga.py --target "$TARGET_ID"
