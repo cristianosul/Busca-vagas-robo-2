@@ -1,16 +1,17 @@
-"""Checa diretamente a disponibilidade HTTP de uma rota pública exata.
+"""Verifica por GET a rota pública de metadados do relatório SINE-MG.
 
-Somente HEAD e, se HEAD não for suportado (405/501), GET em streaming sem consumir
-corpo. Não segue redirecionamentos, não executa JavaScript, não lê cookies/tokens,
-não consulta querydata e não acessa banco/Neon.
+A consulta é somente de disponibilidade: uma única requisição HTTPS GET em streaming,
+sem consumir o corpo, sem seguir redirecionamentos, sem consultar querydata e sem banco.
 """
 from __future__ import annotations
+
 import argparse
 import asyncio
 import json
 import sys
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
+
 import httpx
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -22,55 +23,87 @@ def load_target(target_id: str) -> dict:
     target = data.get("targets", {}).get(target_id)
     if not isinstance(target, dict):
         raise ValueError("Alvo não autorizado no manifesto.")
-    if not is_allowed_url(target.get("endpoint", ""), target):
-        raise ValueError("Endpoint não corresponde ao host/caminho HTTPS exatos.")
-    if target.get("max_requests") != 2:
-        raise ValueError("Limite de requisições inválido.")
+    if not is_allowed_url(target.get("endpoint", ""), target, include_query=False):
+        raise ValueError("Endpoint base não corresponde ao host/caminho HTTPS exatos.")
+    if target.get("max_requests") != 1:
+        raise ValueError("O limite deve ser exatamente uma requisição.")
+    if not isinstance(target.get("query"), dict) or target["query"] != {"preferReadOnlySession": "true"}:
+        raise ValueError("Parâmetros públicos de leitura não correspondem à allowlist.")
+    if not isinstance(target.get("resource_key"), str) or not target["resource_key"]:
+        raise ValueError("Resource key ausente no manifesto.")
     return target
 
 
-def is_allowed_url(url: str, target: dict) -> bool:
+def is_allowed_url(url: str, target: dict, *, include_query: bool = True) -> bool:
     try:
         p = urlsplit(url)
-        return (p.scheme == "https" and p.hostname == target["allowed_host"]
-                and p.path == target["allowed_path"] and p.port in (None, 443)
-                and p.username is None and p.password is None and not p.query and not p.fragment)
+        if not (
+            p.scheme == "https"
+            and p.hostname == target["allowed_host"]
+            and p.path == target["allowed_path"]
+            and p.port in (None, 443)
+            and p.username is None
+            and p.password is None
+            and not p.fragment
+        ):
+            return False
+        expected = target.get("query", {}) if include_query else {}
+        actual = parse_qs(p.query, keep_blank_values=True)
+        expected_normalized = {key: [str(value)] for key, value in expected.items()}
+        return actual == expected_normalized
     except (TypeError, ValueError, KeyError):
         return False
 
 
 def safe_summary(url: str) -> dict:
     p = urlsplit(url)
-    return {"scheme": p.scheme, "host": p.hostname or "", "path": p.path}
+    return {
+        "scheme": p.scheme,
+        "host": p.hostname or "",
+        "path": p.path,
+        "query_keys": sorted(parse_qs(p.query).keys()),
+    }
 
 
 async def audit(target_id: str, target: dict) -> dict:
     endpoint = target["endpoint"]
+    params = target["query"]
     attempts = []
     error = None
     final_url = endpoint
-    async with httpx.AsyncClient(timeout=15.0, follow_redirects=False,
-                                 headers={"User-Agent": "SINE-MG-Public-Metadata-Availability-Audit/1.0"}) as client:
+
+    headers = {
+        "User-Agent": "SINE-MG-Public-Report-ReadOnly-Audit/1.1",
+        "Accept": "application/json",
+        "X-PowerBI-ResourceKey": target["resource_key"],
+        "Referer": "https://app.powerbi.com/",
+    }
+
+    async with httpx.AsyncClient(
+        timeout=20.0,
+        follow_redirects=False,
+        headers=headers,
+    ) as client:
         try:
-            response = await client.head(endpoint)
-            attempts.append({"method": "HEAD", "status": response.status_code,
-                             "content_type": response.headers.get("content-type", "")[:120],
-                             "content_length": response.headers.get("content-length", "")[:40]})
-            final_url = str(response.request.url)
-            if response.status_code in (405, 501):
-                # Streaming response: do not iterate/read the response body.
-                async with client.stream("GET", endpoint) as get_response:
-                    attempts.append({"method": "GET", "status": get_response.status_code,
-                                     "content_type": get_response.headers.get("content-type", "")[:120],
-                                     "content_length": get_response.headers.get("content-length", "")[:40]})
-                    final_url = str(get_response.request.url)
-            if not is_allowed_url(final_url, target):
-                error = "A resposta tentou sair da URL HTTPS exata autorizada."
+            # GET em streaming: registra apenas status e cabeçalhos limitados.
+            # Nenhum byte do corpo é iterado/lido.
+            async with client.stream("GET", endpoint, params=params) as response:
+                final_url = str(response.request.url)
+                attempts.append({
+                    "method": "GET",
+                    "status": response.status_code,
+                    "content_type": response.headers.get("content-type", "")[:120],
+                    "content_length": response.headers.get("content-length", "")[:40],
+                })
+                if not is_allowed_url(final_url, target):
+                    error = "A URL efetiva não corresponde exatamente à allowlist."
+
         except httpx.HTTPError as exc:
             error = f"{type(exc).__name__}: {exc}"
+
     status = attempts[-1]["status"] if attempts else None
     return {
-        "test": "sine_mg_powerbi_direct_metadata_endpoint_availability",
+        "test": "sine_mg_powerbi_public_metadata_get_availability",
         "target_id": target_id,
         "reference": target.get("reference"),
         "title": target.get("title"),
@@ -80,7 +113,9 @@ async def audit(target_id: str, target: dict) -> dict:
         "attempts": attempts,
         "request_count": len(attempts),
         "http_status": status,
-        "technical_check_passed": error is None and status is not None and 200 <= status < 400,
+        "technical_check_passed": (
+            error is None and status is not None and 200 <= status < 300
+        ),
         "redirects_followed": False,
         "response_body_read": False,
         "dataset_rows_read": False,
@@ -94,7 +129,10 @@ async def audit(target_id: str, target: dict) -> dict:
         "publishing_enabled": False,
         "individual_vacancies_confirmed": False,
         "error": error,
-        "interpretation": "Um status HTTP 2xx/3xx aqui confirma somente disponibilidade técnica da rota pública; não confirma conteúdo, vagas abertas ou inscrições disponíveis."
+        "interpretation": (
+            "Um HTTP 2xx confirma somente que a rota pública de metadados respondeu. "
+            "Este teste não lê dados do painel nem confirma vagas individuais."
+        ),
     }
 
 
@@ -102,16 +140,24 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--target", required=True)
     args = parser.parse_args()
+
     try:
         target = load_target(args.target)
     except Exception as exc:
-        print(json.dumps({"technical_check_passed": False, "error": f"{type(exc).__name__}: {exc}",
-                          "response_body_read": False, "database_access": False,
-                          "writes_performed": False, "publishing_enabled": False}, ensure_ascii=False, indent=2))
+        print(json.dumps({
+            "technical_check_passed": False,
+            "error": f"{type(exc).__name__}: {exc}",
+            "response_body_read": False,
+            "database_access": False,
+            "writes_performed": False,
+            "publishing_enabled": False,
+        }, ensure_ascii=False, indent=2))
         return 2
+
     report = asyncio.run(audit(args.target, target))
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0 if report["technical_check_passed"] else 1
+
 
 if __name__ == "__main__":
     sys.exit(main())
