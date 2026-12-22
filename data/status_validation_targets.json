@@ -1,15 +1,73 @@
 {
   "schema_version": 1,
-  "description": "Lista restrita de páginas autorizadas para auditoria pública GET/HEAD. Não aceitar URLs diretamente do usuário/workflow.",
+  "description": "Alvos previamente revisados para auditoria pública HTTPS GET/HEAD. Nunca aceitar URLs diretamente do formulário do workflow.",
   "targets": {
     "grupo_iquine_2214": {
       "reference": "discovery_2214",
+      "target_kind": "vacancy_page",
+      "scope_note": "Página oficial da vaga; a auditoria verifica sinais públicos, mas não submete candidatura.",
       "title": "Estagiário(a) de Produção",
       "company": "Grupo Iquine",
       "municipality": "Acarape",
       "state": "CE",
       "url": "https://grupoiquine.jobs.recrut.ai/coresdofuturo/job/JETNPT",
-      "allowed_hosts": ["grupoiquine.jobs.recrut.ai"]
+      "allowed_hosts": [
+        "grupoiquine.jobs.recrut.ai"
+      ]
+    },
+    "grupo_zelo_2314": {
+      "reference": "discovery_2314",
+      "target_kind": "vacancy_page",
+      "scope_note": "Anúncio Agente Funerário V; a disponibilidade atual ainda não foi confirmada.",
+      "title": "Agente Funerário V",
+      "company": "Grupo Zelo",
+      "municipality": "Abaeté",
+      "state": "MG",
+      "url": "https://grupozelo.pandape.infojobs.com.br/Detail/3433093",
+      "allowed_hosts": [
+        "grupozelo.pandape.infojobs.com.br"
+      ]
+    },
+    "randstad_2275": {
+      "reference": "discovery_2275",
+      "target_kind": "vacancy_page",
+      "scope_note": "Anúncio temporário relacionado à Black Friday/fim de ano; verificar sinais atuais, sem presumir que continue aberto.",
+      "title": "Auxiliar de Loja",
+      "company": "Randstad Brasil",
+      "municipality": "Alexânia",
+      "state": "GO",
+      "url": "https://randstad-brasil.pandape.infojobs.com.br/Detail/3716707",
+      "allowed_hosts": [
+        "randstad-brasil.pandape.infojobs.com.br"
+      ]
+    },
+    "yamaha_curriculum_2234": {
+      "reference": "discovery_2234",
+      "target_kind": "vacancy_page",
+      "scope_note": "Anúncio de Vendedor ligado à Yamaha/Grupo River publicado no portal Curriculum; o portal não é a empresa contratante.",
+      "title": "Vendedor",
+      "company": "Yamaha / Grupo River (anúncio no Curriculum)",
+      "municipality": "Alegre",
+      "state": "ES",
+      "url": "https://www.curriculum.com.br/vagas/vaga/1708664/de-Vendedor/em-ES/em-Alegre",
+      "allowed_hosts": [
+        "www.curriculum.com.br",
+        "curriculum.com.br"
+      ]
+    },
+    "sine_mg_painel_2309": {
+      "reference": "discovery_2309",
+      "target_kind": "official_source_portal",
+      "scope_note": "Painel estadual oficial do SINE/MG. É uma auditoria do portal-fonte, não de uma vaga individual; sua existência não confirma disponibilidade de nenhuma vaga específica.",
+      "title": "Painel de Vagas do SINE",
+      "company": "Governo de Minas Gerais / SINE",
+      "municipality": "Painel estadual",
+      "state": "MG",
+      "url": "https://www.social.mg.gov.br/trabalho-e-emprego/mercado-de-trabalho/sine/painel-de-vagas-do-sine",
+      "allowed_hosts": [
+        "www.social.mg.gov.br",
+        "social.mg.gov.br"
+      ]
     }
   }
 }
