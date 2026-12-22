@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "description": "Lista restrita de páginas autorizadas para auditoria pública GET/HEAD. Não aceitar URLs diretamente do usuário/workflow.",
+  "targets": {
+    "grupo_iquine_2214": {
+      "reference": "discovery_2214",
+      "title": "Estagiário(a) de Produção",
+      "company": "Grupo Iquine",
+      "municipality": "Acarape",
+      "state": "CE",
+      "url": "https://grupoiquine.jobs.recrut.ai/coresdofuturo/job/JETNPT",
+      "allowed_hosts": ["grupoiquine.jobs.recrut.ai"]
+    }
+  }
+}
