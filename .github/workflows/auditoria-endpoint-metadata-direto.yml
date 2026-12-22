@@ -1,4 +1,4 @@
-name: Auditoria direta do endpoint público de metadados SINE-MG (somente leitura)
+name: Auditoria GET da rota pública de metadados SINE-MG (somente leitura)
 
 on:
   workflow_dispatch:
@@ -7,7 +7,7 @@ permissions:
   contents: read
 
 jobs:
-  auditoria-metadados-direta:
+  auditoria-metadados-get:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
@@ -32,7 +32,7 @@ jobs:
           test -z "$NEON_DATABASE_URL"
           test "$PUBLISHING_ENABLED" = "false"
           echo "Banco ausente; Neon não configurado; publicação desativada."
-      - name: Testar allowlist do endpoint
+      - name: Testar allowlist estrita
         run: python -m pytest tests/test_powerbi_metadata_direct_guard.py -q
-      - name: Verificar endpoint por HEAD e, se necessário, GET sem ler corpo
+      - name: Fazer uma única consulta GET pública em streaming
         run: python scripts/auditar_powerbi_metadados_direto.py --target "$TARGET_ID"
