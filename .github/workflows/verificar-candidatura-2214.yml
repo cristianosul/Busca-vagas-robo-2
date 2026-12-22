@@ -1,0 +1,42 @@
+name: Verificar candidatura pública - Grupo Iquine 2214
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verificar-candidatura:
+    name: Inspecionar botão e formulário sem enviar
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      DATABASE_URL: ""
+      NEON_DATABASE_URL: ""
+      PUBLISHING_ENABLED: "false"
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - name: Baixar repositório
+        uses: actions/checkout@v4
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Instalar navegador de teste
+        run: |
+          python -m pip install "playwright>=1.50,<2.0"
+          python -m playwright install --with-deps chromium
+
+      - name: Confirmar ambiente sem banco e sem publicação
+        run: |
+          set -euo pipefail
+          test -z "$DATABASE_URL"
+          test -z "$NEON_DATABASE_URL"
+          test "$PUBLISHING_ENABLED" = "false"
+          echo "Sem credenciais de banco; publicação desativada."
+
+      - name: Inspecionar página oficial, botão e formulário
+        run: python scripts/verificar_candidatura_2214.py
