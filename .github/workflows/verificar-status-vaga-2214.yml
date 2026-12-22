@@ -1,0 +1,35 @@
+name: Verificar status público da vaga 2214
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verificar-status:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      DATABASE_URL: ""
+      NEON_DATABASE_URL: ""
+      PUBLISHING_ENABLED: "false"
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Instalar navegador
+        run: |
+          python -m pip install "playwright>=1.50,<2.0"
+          python -m playwright install --with-deps chromium
+      - name: Confirmar ambiente sem banco
+        run: |
+          set -euo pipefail
+          test -z "$DATABASE_URL"
+          test -z "$NEON_DATABASE_URL"
+          test "$PUBLISHING_ENABLED" = "false"
+          echo "Banco não configurado; publicação desativada."
+      - name: Verificar sinais públicos
+        run: python scripts/verificar_status_vaga_2214.py
