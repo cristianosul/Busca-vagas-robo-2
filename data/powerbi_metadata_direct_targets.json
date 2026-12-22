@@ -1,6 +1,6 @@
 {
-  "schema_version": 1,
-  "description": "Verificação direta e somente leitura de uma única rota pública exata de metadados do relatório SINE-MG. Sem navegador, sem scripts de terceiros, sem consulta de dados e sem leitura do corpo.",
+  "schema_version": 2,
+  "description": "Teste de uma única consulta HTTPS GET em streaming à rota pública de metadados do relatório SINE-MG. Não lê corpo, dados de vagas, cookies, tokens de sessão ou banco.",
   "targets": {
     "sine_mg_public_powerbi": {
       "reference": "discovery_2309",
@@ -10,8 +10,12 @@
       "endpoint": "https://wabi-brazil-south-b-primary-api.analysis.windows.net/public/reports/87c59407-9ce3-46a1-b354-11284dbb3dab/modelsAndExploration",
       "allowed_host": "wabi-brazil-south-b-primary-api.analysis.windows.net",
       "allowed_path": "/public/reports/87c59407-9ce3-46a1-b354-11284dbb3dab/modelsAndExploration",
-      "max_requests": 2,
-      "note": "HEAD primeiro; GET somente se HEAD retornar 405 ou 501. O corpo de GET não será consumido. Redirecionamentos são bloqueados."
+      "resource_key": "87c59407-9ce3-46a1-b354-11284dbb3dab",
+      "query": {
+        "preferReadOnlySession": "true"
+      },
+      "max_requests": 1,
+      "note": "Uma única requisição GET em streaming; o corpo da resposta não é consumido e redirecionamentos não são seguidos."
     }
   }
 }
