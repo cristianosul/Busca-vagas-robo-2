@@ -233,6 +233,8 @@ async def audit(target_id: str, target: dict) -> dict:
         "company": target.get("company"),
         "municipality": target.get("municipality"),
         "state": target.get("state"),
+        "target_kind": target.get("target_kind", "vacancy_page"),
+        "scope_note": target.get("scope_note"),
         "source_url": requested_url,
         "final_url": final_url,
         "http_status": status_code,
