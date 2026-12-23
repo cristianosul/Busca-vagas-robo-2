@@ -5,10 +5,7 @@
       "allowed_host": "wabi-brazil-south-b-primary-api.analysis.windows.net",
       "resource_key": "87c59407-9ce3-46a1-b354-11284dbb3dab",
       "models_endpoint": "https://wabi-brazil-south-b-primary-api.analysis.windows.net/public/reports/87c59407-9ce3-46a1-b354-11284dbb3dab/modelsAndExploration",
-      "schema_endpoint": "https://wabi-brazil-south-b-primary-api.analysis.windows.net/public/reports/conceptualschema",
       "models_path": "/public/reports/87c59407-9ce3-46a1-b354-11284dbb3dab/modelsAndExploration",
-      "schema_path": "/public/reports/conceptualschema",
-      "max_requests": 2,
       "max_response_bytes": 1048576
     }
   }
