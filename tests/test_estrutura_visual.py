@@ -20,3 +20,8 @@ def test_querydata_not_in_scope():
  src=p.read_text()
  assert '/querydata' not in src.lower()
  assert 'client.post(' not in src.lower()
+
+def test_nested_definition_shape_recurses_without_values():
+ x=m.shape({'explorationContent':{'visuals':[{'config':'{"query":{"table":"secret_table"}}'}]}})
+ assert 'children' in x
+ assert 'secret_table' not in str(x)
