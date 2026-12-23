@@ -21,16 +21,26 @@ def json_string(v:Any)->Any:
         except json.JSONDecodeError:return None
     return None
 
-def shape(v:Any,depth:int=0)->Any:
-    if depth>=MAX_DEPTH:return {'kind':'depth_limit'}
+def shape(v:Any,depth:int=0,budget:list[int]|None=None)->Any:
+    if budget is None: budget=[0]
+    budget[0]+=1
+    if budget[0]>180: return {'kind':'node_limit'}
+    if depth>=10:return {'kind':'depth_limit'}
     if isinstance(v,dict):
-        return {'kind':'object','keys':sorted(str(k) for k in list(v.keys())[:MAX_ITEMS]),'key_count':len(v)}
+        out={'kind':'object','keys':sorted(str(k) for k in list(v.keys())[:40]),'key_count':len(v)}
+        # Recurse only into likely report-definition containers; never emit scalar values.
+        children={}
+        for k,val in list(v.items())[:40]:
+            if isinstance(val,(dict,list)) or (isinstance(val,str) and val.strip().startswith(('{','['))):
+                children[str(k)]=shape(val,depth+1,budget)
+        if children: out['children']=children
+        return out
     if isinstance(v,list):
-        first=v[0] if v else None
-        return {'kind':'array','length':len(v),'first_item':shape(first,depth+1) if first is not None else None}
+        sample=[shape(x,depth+1,budget) for x in v[:3]]
+        return {'kind':'array','length':len(v),'sample_shapes':sample}
     if isinstance(v,str):
         parsed=json_string(v)
-        if parsed is not None:return {'kind':'json_string','parsed_shape':shape(parsed,depth+1)}
+        if parsed is not None:return {'kind':'json_string','parsed_shape':shape(parsed,depth+1,budget)}
         return {'kind':'string'}
     if v is None:return {'kind':'null'}
     if isinstance(v,bool):return {'kind':'boolean'}
@@ -38,6 +48,7 @@ def shape(v:Any,depth:int=0)->Any:
     return {'kind':type(v).__name__}
 
 def summarize(payload:Any)->dict[str,Any]:
+    keys=['explorationContent','pods','report','resourcePackages','mobileStateContent','mobileState']
     exp=payload.get('exploration') if isinstance(payload,dict) else None
     sections=exp.get('sections') if isinstance(exp,dict) else None
     out=[]
@@ -45,19 +56,16 @@ def summarize(payload:Any)->dict[str,Any]:
         for si,sec in enumerate(sections[:10]):
             if not isinstance(sec,dict):continue
             visuals=sec.get('visualContainers')
-            item={'section_index':si,'section_keys':sorted(sec.keys()),'visual_container_type':type(visuals).__name__,'visual_count':len(visuals) if isinstance(visuals,list) else 0,'visuals':[]}
-            if isinstance(visuals,list):
-                for vi,v in enumerate(visuals[:19]):
-                    if not isinstance(v,dict):
-                        item['visuals'].append({'visual_index':vi,'shape':shape(v)})
-                        continue
-                    fields={}
-                    for k,val in v.items():
-                        # Only report field names and data shapes; never scalar values.
-                        fields[str(k)]=shape(val)
-                    item['visuals'].append({'visual_index':vi,'keys':sorted(v.keys()),'fields':fields})
-            out.append(item)
-    return {'top_level_keys':sorted(payload.keys()) if isinstance(payload,dict) else [],'exploration_shape':shape(exp),'sections':out,'metadata_only':True,'scalar_values_emitted':False}
+            out.append({'section_index':si,'section_keys':sorted(sec.keys()),'visual_count':len(visuals) if isinstance(visuals,list) else 0,'visuals':[
+                {'visual_index':vi,'keys':sorted(v.keys()) if isinstance(v,dict) else [],'fields':{str(k):shape(val) for k,val in v.items()} if isinstance(v,dict) else shape(v)}
+                for vi,v in enumerate(visuals[:19] if isinstance(visuals,list) else [])]})
+    roots={}
+    for k in keys:
+        if isinstance(payload,dict) and k in payload: roots[k]=shape(payload[k])
+    if isinstance(exp,dict):
+        for k in ['explorationContent','pods','report','resourcePackages']:
+            if k in exp: roots['exploration.'+k]=shape(exp[k])
+    return {'top_level_keys':sorted(payload.keys()) if isinstance(payload,dict) else [],'exploration_keys':sorted(exp.keys()) if isinstance(exp,dict) else [],'sections':out,'other_definition_roots':roots,'metadata_only':True,'scalar_values_emitted':False}
 
 async def run(t:dict[str,Any])->dict[str,Any]:
     url=t['models_endpoint']+'?preferReadOnlySession=true'
