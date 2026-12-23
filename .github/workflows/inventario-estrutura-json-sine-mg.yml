@@ -1,0 +1,34 @@
+name: Inventário estrutural do JSON público SINE-MG (somente metadados)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  schema-inventory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      DATABASE_URL: ""
+      NEON_DATABASE_URL: ""
+      PUBLISHING_ENABLED: "false"
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Instalar dependências isoladas
+        run: python -m pip install "httpx>=0.27,<1" "pytest>=8,<9"
+      - name: Confirmar ausência de banco e publicação
+        run: |
+          set -euo pipefail
+          test -z "$DATABASE_URL"
+          test -z "$NEON_DATABASE_URL"
+          test "$PUBLISHING_ENABLED" = "false"
+      - name: Testar allowlist e filtro de dados
+        run: python -m pytest tests/test_inventariar_json_sine_mg.py -q
+      - name: Ler estrutura e rótulos de metadados (GET único)
+        run: python scripts/inventariar_json_sine_mg.py --target sine_mg_public_powerbi
