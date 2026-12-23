@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "description": "Leitura somente do JSON de metadados públicos do modelo Power BI SINE-MG; sem consultar dados de vagas.",
+  "targets": {
+    "sine_mg_public_powerbi": {
+      "endpoint": "https://wabi-brazil-south-b-primary-api.analysis.windows.net/public/reports/87c59407-9ce3-46a1-b354-11284dbb3dab/modelsAndExploration",
+      "allowed_host": "wabi-brazil-south-b-primary-api.analysis.windows.net",
+      "allowed_path": "/public/reports/87c59407-9ce3-46a1-b354-11284dbb3dab/modelsAndExploration",
+      "resource_key": "87c59407-9ce3-46a1-b354-11284dbb3dab"
+    }
+  }
+}
