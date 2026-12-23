@@ -1,6 +1,5 @@
 {
   "schema_version": 1,
-  "description": "Leitura somente do esquema do relatório público SINE-MG; não consulta linhas de vagas.",
   "targets": {
     "sine_mg_public_powerbi": {
       "allowed_host": "wabi-brazil-south-b-primary-api.analysis.windows.net",
