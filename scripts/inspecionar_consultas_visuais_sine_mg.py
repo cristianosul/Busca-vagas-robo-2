@@ -13,14 +13,14 @@ from urllib.parse import urlsplit
 import httpx
 
 ROOT = Path(__file__).resolve().parents[1]
-# The repository workflow runs from the project root; this script is copied there.
 MANIFEST = ROOT / "data" / "sine_mg_schema_targets.json"
 MAX_VISUALS = 30
-MAX_NODES = 5000
+MAX_NODES = 8_000
 MAX_RESPONSE_BYTES = 1_048_576
 
 
 def allowed_url(url: str, target: dict[str, Any]) -> bool:
+    """Allow only the exact public Power BI metadata endpoint."""
     try:
         parsed = urlsplit(url)
         return (
@@ -33,29 +33,29 @@ def allowed_url(url: str, target: dict[str, Any]) -> bool:
             and parsed.password is None
             and not parsed.fragment
         )
-    except Exception:
+    except (KeyError, TypeError, ValueError):
         return False
 
 
 def decode_json_string(value: Any) -> Any:
+    """Decode JSON embedded as strings in Power BI's nested report structure."""
     if isinstance(value, str):
-        stripped = value.strip()
-        if stripped.startswith(("{", "[")):
+        candidate = value.strip()
+        if candidate.startswith(("{", "[")):
             try:
-                return json.loads(stripped)
+                return json.loads(candidate)
             except json.JSONDecodeError:
                 return value
     return value
 
 
 def walk(value: Any, *, max_nodes: int = MAX_NODES) -> Iterator[Any]:
-    """Walk JSON nodes without returning scalar data."""
+    """Walk bounded JSON structure; callers emit identifiers, never scalar values."""
     stack = [value]
     seen = 0
     while stack and seen < max_nodes:
-        current = stack.pop()
+        current = decode_json_string(stack.pop())
         seen += 1
-        current = decode_json_string(current)
         yield current
         if isinstance(current, dict):
             stack.extend(reversed(list(current.values())))
@@ -63,216 +63,273 @@ def walk(value: Any, *, max_nodes: int = MAX_NODES) -> Iterator[Any]:
             stack.extend(reversed(current))
 
 
-def extract_query_objects(value: Any) -> list[dict[str, Any]]:
-    found: list[dict[str, Any]] = []
+def _fingerprint(value: Any) -> str:
+    raw = json.dumps(value, sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _add_visual_list(
+    output: list[list[Any]], fingerprints: set[str], value: Any
+) -> None:
+    value = decode_json_string(value)
+    if not isinstance(value, list):
+        return
+    fingerprint = _fingerprint(value)
+    if fingerprint not in fingerprints:
+        fingerprints.add(fingerprint)
+        output.append(value)
+
+
+def collect_visual_lists(payload: Any) -> list[list[Any]]:
+    """Read PBIR page definitions and the compact exploration section fallback.
+
+    Power BI can encode explorationContent, explorationDocument, pages, visual
+    content, and visual query as JSON strings at multiple nesting levels.
+    """
+    if not isinstance(payload, dict):
+        return []
+    exploration = decode_json_string(payload.get("exploration"))
+    if not isinstance(exploration, dict):
+        return []
+
+    output: list[list[Any]] = []
     fingerprints: set[str] = set()
-    for node in walk(value):
+    content = decode_json_string(exploration.get("explorationContent"))
+
+    if isinstance(content, dict):
+        document = decode_json_string(content.get("explorationDocument"))
+        if isinstance(document, dict):
+            pages = decode_json_string(document.get("pages"))
+            if isinstance(pages, list):
+                for page in pages[:20]:
+                    page = decode_json_string(page)
+                    if isinstance(page, dict):
+                        _add_visual_list(output, fingerprints, page.get("visualContainers"))
+
+        # Some report versions place the page/document one or more levels deeper.
+        for node in walk(content):
+            if isinstance(node, dict) and "visualContainers" in node:
+                _add_visual_list(output, fingerprints, node.get("visualContainers"))
+
+    sections = decode_json_string(exploration.get("sections"))
+    if isinstance(sections, list):
+        for section in sections[:20]:
+            section = decode_json_string(section)
+            if isinstance(section, dict):
+                _add_visual_list(output, fingerprints, section.get("visualContainers"))
+
+    return output
+
+
+def _find_field(value: Any) -> dict[str, str] | None:
+    """Extract only a semantic field identifier from a projection."""
+    for node in walk(value, max_nodes=500):
+        if not isinstance(node, dict):
+            continue
+        prop = node.get("Property")
+        if isinstance(prop, str) and prop:
+            result = {"field": prop[:160]}
+            for key in ("Column", "Measure", "Aggregation", "Hierarchy", "Calculation"):
+                if key in node:
+                    result["kind"] = key.lower()
+                    break
+            return result
+    return None
+
+
+def _source_entities(query: Any) -> list[str]:
+    entities: list[str] = []
+    for node in walk(query, max_nodes=1_500):
+        if not isinstance(node, dict):
+            continue
+        sources = node.get("From", node.get("from"))
+        if isinstance(sources, list):
+            for source in sources[:30]:
+                if isinstance(source, dict) and isinstance(source.get("Entity"), str):
+                    name = source["Entity"][:160]
+                    if name not in entities:
+                        entities.append(name)
+        source_ref = node.get("SourceRef")
+        if isinstance(source_ref, dict) and isinstance(source_ref.get("Entity"), str):
+            name = source_ref["Entity"][:160]
+            if name not in entities:
+                entities.append(name)
+    return entities[:30]
+
+
+def _legacy_query_shapes(query: Any) -> list[dict[str, Any]]:
+    """Summarize legacy From/Select definitions without emitting filter values."""
+    results: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for node in walk(query, max_nodes=1_500):
         if not isinstance(node, dict):
             continue
         from_items = node.get("From", node.get("from"))
         select_items = node.get("Select", node.get("select"))
         if not isinstance(from_items, list) or not isinstance(select_items, list):
             continue
-        # Require at least one recognizable projection to avoid mistaking unrelated objects.
-        if not any(isinstance(item, dict) for item in select_items):
-            continue
-        fingerprint = hashlib.sha256(
-            json.dumps(node, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
-        ).hexdigest()
-        if fingerprint not in fingerprints:
-            fingerprints.add(fingerprint)
-            found.append(node)
-    return found[:10]
-
-
-def query_sources(query: dict[str, Any]) -> list[dict[str, Any]]:
-    raw = query.get("From", query.get("from", []))
-    output = []
-    if isinstance(raw, list):
-        for item in raw[:30]:
-            if not isinstance(item, dict):
+        sources = []
+        for source in from_items[:30]:
+            if not isinstance(source, dict):
                 continue
-            entry: dict[str, Any] = {}
-            if isinstance(item.get("Name"), str):
-                entry["alias"] = item["Name"][:120]
-            if isinstance(item.get("Entity"), str):
-                entry["entity"] = item["Entity"][:160]
+            entry: dict[str, str] = {}
+            if isinstance(source.get("Name"), str):
+                entry["alias"] = source["Name"][:100]
+            if isinstance(source.get("Entity"), str):
+                entry["entity"] = source["Entity"][:160]
             if entry:
-                output.append(entry)
-    return output
+                sources.append(entry)
+        fields = []
+        for projection in select_items[:100]:
+            field = _find_field(projection)
+            if field and field not in fields:
+                fields.append(field)
+        summary = {
+            "source_count": len(from_items),
+            "sources": sources,
+            "select_count": len(select_items),
+            "selected_fields": fields[:100],
+        }
+        key = _fingerprint(summary)
+        if key not in seen:
+            seen.add(key)
+            results.append(summary)
+        if len(results) >= 5:
+            break
+    return results
 
 
-def _projection_field(item: dict[str, Any]) -> dict[str, str] | None:
-    """Return only field identifiers from a semantic projection, never constants."""
-    stack: list[tuple[Any, str | None]] = [(item, None)]
-    visited = 0
-    while stack and visited < 100:
-        node, kind = stack.pop()
-        visited += 1
-        if isinstance(node, dict):
-            recognized = {"Column", "Measure", "Aggregation", "Hierarchy", "Calculation"}
-            for candidate in recognized:
-                if candidate in node and isinstance(node[candidate], (dict, list)):
-                    stack.append((node[candidate], candidate.lower()))
-            prop = node.get("Property")
-            if isinstance(prop, str) and prop:
-                result = {"field": prop[:160]}
-                if kind:
-                    result["kind"] = kind
-                alias = item.get("Name")
-                if isinstance(alias, str) and alias:
-                    result["alias"] = alias[:180]
-                return result
-            for key, child in node.items():
-                if key not in recognized and isinstance(child, (dict, list)):
-                    stack.append((child, kind))
-        elif isinstance(node, list):
-            stack.extend((child, kind) for child in node[:30])
-    return None
+def _query_state_summary(query: Any) -> dict[str, Any]:
+    query = decode_json_string(query)
+    if not isinstance(query, dict):
+        return {
+            "query_keys": [], "roles": [], "selected_fields": [],
+            "source_entities": [], "legacy_query_shapes": [],
+        }
 
+    state = decode_json_string(query.get("queryState"))
+    roles: list[dict[str, Any]] = []
+    all_fields: list[dict[str, str]] = []
+    if isinstance(state, dict):
+        for role, role_data in list(state.items())[:40]:
+            role_data = decode_json_string(role_data)
+            projections = role_data.get("projections") if isinstance(role_data, dict) else None
+            role_fields: list[dict[str, str]] = []
+            if isinstance(projections, list):
+                for projection in projections[:60]:
+                    if not isinstance(projection, dict):
+                        continue
+                    field = _find_field(projection.get("field", projection))
+                    entry: dict[str, str] = {}
+                    if field:
+                        entry.update(field)
+                    for prop in ("queryRef", "nativeQueryRef"):
+                        value = projection.get(prop)
+                        if isinstance(value, str) and value:
+                            entry[prop] = value[:180]
+                    if entry:
+                        role_fields.append(entry)
+                        if entry not in all_fields:
+                            all_fields.append(entry)
+            roles.append({
+                "role": str(role)[:100],
+                "projection_count": len(projections) if isinstance(projections, list) else 0,
+                "fields": role_fields[:60],
+            })
 
-def query_selects(query: dict[str, Any]) -> list[dict[str, str]]:
-    raw = query.get("Select", query.get("select", []))
-    result = []
-    if isinstance(raw, list):
-        for item in raw[:100]:
-            if isinstance(item, dict):
-                field = _projection_field(item)
-                if field and field not in result:
-                    result.append(field)
-    return result
-
-
-def query_filters(query: dict[str, Any]) -> dict[str, Any]:
-    """Summarize predicate structure; deliberately discard all filter constants."""
-    raw = query.get("Where", query.get("where", []))
-    if not isinstance(raw, list):
-        return {"count": 0, "fields": [], "operators": []}
-    fields: list[str] = []
-    operators: list[str] = []
-    operation_keys = {
-        "Comparison", "In", "Between", "And", "Or", "Not", "Contains",
-        "StartsWith", "EndsWith", "DateSpan", "Condition", "Filter",
+    return {
+        "query_keys": sorted(str(key) for key in query.keys())[:60],
+        "roles": roles,
+        "selected_fields": all_fields[:150],
+        "source_entities": _source_entities(query),
+        "legacy_query_shapes": _legacy_query_shapes(query),
     }
-    for predicate in raw[:100]:
-        for node in walk(predicate, max_nodes=500):
-            if isinstance(node, dict):
-                prop = node.get("Property")
-                if isinstance(prop, str) and prop and prop not in fields:
-                    fields.append(prop[:160])
-                for key in node.keys():
-                    if key in operation_keys and key not in operators:
-                        operators.append(key)
-    return {"count": len(raw), "fields": fields[:100], "operators": operators[:30]}
 
 
-def projection_roles(single_visual: Any) -> list[dict[str, Any]]:
-    if not isinstance(single_visual, dict):
-        return []
-    projections = single_visual.get("projections")
-    result = []
-    if isinstance(projections, dict):
-        for role, entries in list(projections.items())[:40]:
-            refs = []
-            if isinstance(entries, list):
-                for entry in entries[:50]:
-                    if isinstance(entry, dict) and isinstance(entry.get("queryRef"), str):
-                        refs.append(entry["queryRef"][:180])
-            result.append({"role": str(role)[:100], "query_refs": refs})
-    return result
+def summarize_visual(index: int, visual_container: Any) -> dict[str, Any]:
+    if not isinstance(visual_container, dict):
+        return {"visual_index": index, "visual_type": [], "query_present": False, "query_definitions": []}
 
-
-def collect_visual_lists(payload: Any) -> list[list[Any]]:
-    exploration = payload.get("exploration") if isinstance(payload, dict) else None
-    if not isinstance(exploration, dict):
-        return []
-    lists: list[list[Any]] = []
-    sections = exploration.get("sections")
-    if isinstance(sections, list):
-        for section in sections:
-            if isinstance(section, dict) and isinstance(section.get("visualContainers"), list):
-                lists.append(section["visualContainers"])
-    if lists:
-        return lists
-    # Fallback for report formats that put the pages only under explorationContent.
-    content = decode_json_string(exploration.get("explorationContent"))
-    for node in walk(content):
-        if isinstance(node, dict) and isinstance(node.get("visualContainers"), list):
-            lists.append(node["visualContainers"])
-            if len(lists) >= 10:
-                break
-    return lists
-
-
-def summarize_visual(index: int, visual: Any) -> dict[str, Any]:
+    content = decode_json_string(visual_container.get("content"))
+    visual = decode_json_string(content.get("visual")) if isinstance(content, dict) else None
     if not isinstance(visual, dict):
-        return {"visual_index": index, "visual_type": None, "query_definitions": []}
-    config = decode_json_string(visual.get("config"))
-    query_value = decode_json_string(visual.get("query"))
-    config_nodes = list(walk(config, max_nodes=MAX_NODES)) if config is not None else []
-    single_visuals = [
-        node.get("singleVisual") for node in config_nodes
-        if isinstance(node, dict) and isinstance(node.get("singleVisual"), dict)
-    ]
-    visual_types = []
-    projections = []
-    for single in single_visuals:
-        visual_type = single.get("visualType")
-        if isinstance(visual_type, str) and visual_type not in visual_types:
-            visual_types.append(visual_type[:120])
-        roles = projection_roles(single)
-        if roles:
-            projections.extend(roles)
-    all_query_roots = []
-    for source in (config, query_value):
-        if source is not None:
-            all_query_roots.extend(extract_query_objects(source))
-    # Remove duplicates across config.query / prototypeQuery.
-    unique = []
-    seen = set()
-    for q in all_query_roots:
-        fp = hashlib.sha256(json.dumps(q, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
-        if fp not in seen:
-            seen.add(fp)
-            unique.append(q)
+        visual = decode_json_string(visual_container.get("visual"))
+    if not isinstance(visual, dict):
+        visual = {}
+
+    visual_types: list[str] = []
+    visual_type = visual.get("visualType")
+    if isinstance(visual_type, str):
+        visual_types.append(visual_type[:120])
+
+    query = decode_json_string(visual.get("query"))
+    if query is None:
+        query = decode_json_string(visual_container.get("query"))
+    summary = _query_state_summary(query)
+
+    # Older versions expose the semantic query in config.prototypeQuery.
+    config = decode_json_string(visual_container.get("config"))
+    legacy_config_queries: list[dict[str, Any]] = []
+    if config is not None:
+        for node in walk(config):
+            if isinstance(node, dict):
+                single = node.get("singleVisual")
+                if isinstance(single, dict):
+                    kind = single.get("visualType")
+                    if isinstance(kind, str) and kind not in visual_types:
+                        visual_types.append(kind[:120])
+                legacy_config_queries.extend(_legacy_query_shapes(node))
+                if len(legacy_config_queries) >= 5:
+                    break
+
+    legacy = summary["legacy_query_shapes"]
+    for item in legacy_config_queries:
+        if item not in legacy:
+            legacy.append(item)
+    has_query = bool(
+        summary["roles"] or summary["selected_fields"] or summary["source_entities"]
+        or summary["legacy_query_shapes"]
+    )
     definitions = []
-    for q in unique[:8]:
+    if has_query:
         definitions.append({
-            "sources": query_sources(q),
-            "selected_fields": query_selects(q),
-            "filters": query_filters(q),
-            "query_keys": sorted(str(k) for k in q.keys())[:50],
+            "source_entities": summary["source_entities"],
+            "roles": summary["roles"],
+            "selected_fields": summary["selected_fields"],
+            "legacy_query_shapes": summary["legacy_query_shapes"][:5],
+            "query_keys": summary["query_keys"],
         })
+
     return {
         "visual_index": index,
         "visual_type": visual_types,
-        "projection_roles": projections[:80],
+        "query_present": has_query,
         "query_definition_count": len(definitions),
         "query_definitions": definitions,
+        "metadata_only": True,
     }
 
 
 def summarize(payload: Any) -> dict[str, Any]:
-    lists = collect_visual_lists(payload)
-    visual_summaries = []
-    seen_visuals: set[str] = set()
-    for visual_list in lists:
+    visual_lists = collect_visual_lists(payload)
+    output: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for visual_list in visual_lists:
         for visual in visual_list:
-            fingerprint = hashlib.sha256(
-                json.dumps(visual, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
-            ).hexdigest()
-            if fingerprint in seen_visuals:
+            fingerprint = _fingerprint(visual)
+            if fingerprint in seen:
                 continue
-            seen_visuals.add(fingerprint)
-            visual_summaries.append(summarize_visual(len(visual_summaries), visual))
-            if len(visual_summaries) >= MAX_VISUALS:
+            seen.add(fingerprint)
+            output.append(summarize_visual(len(output), visual))
+            if len(output) >= MAX_VISUALS:
                 break
-        if len(visual_summaries) >= MAX_VISUALS:
+        if len(output) >= MAX_VISUALS:
             break
+
     return {
-        "visual_count_inspected": len(visual_summaries),
-        "visuals_with_query_definitions": sum(1 for item in visual_summaries if item["query_definition_count"]),
-        "visuals": visual_summaries,
+        "visual_count_inspected": len(output),
+        "visuals_with_query_definitions": sum(1 for item in output if item["query_definition_count"]),
+        "visuals": output,
         "metadata_only": True,
         "scalar_values_emitted": False,
         "filter_literal_values_emitted": False,
@@ -281,14 +338,18 @@ def summarize(payload: Any) -> dict[str, Any]:
 
 async def run(target: dict[str, Any]) -> dict[str, Any]:
     url = target["models_endpoint"] + "?preferReadOnlySession=true"
+    if not allowed_url(url, target):
+        raise ValueError("Endpoint fora da allowlist exata")
     headers = {
-        "User-Agent": "SINE-MG-Visual-Query-Structure-Audit/1.0",
+        "User-Agent": "SINE-MG-Visual-Query-Structure-Audit/2.0",
         "Accept": "application/json",
         "X-PowerBI-ResourceKey": target["resource_key"],
         "Referer": "https://app.powerbi.com/",
     }
     async with httpx.AsyncClient(
-        timeout=httpx.Timeout(30, connect=15), follow_redirects=False, headers=headers
+        timeout=httpx.Timeout(30, connect=15),
+        follow_redirects=False,
+        headers=headers,
     ) as client:
         async with client.stream("GET", url) as response:
             status = response.status_code
@@ -302,6 +363,7 @@ async def run(target: dict[str, Any]) -> dict[str, Any]:
                 if len(body) + len(chunk) > limit:
                     raise ValueError("Resposta excedeu limite de bytes")
                 body.extend(chunk)
+
     payload = json.loads(bytes(body).decode("utf-8-sig"))
     return {
         "request_limit": 1,
@@ -329,8 +391,6 @@ def main() -> int:
         target = manifest["targets"].get(args.target)
         if not isinstance(target, dict):
             raise ValueError("Alvo não autorizado")
-        if not allowed_url(target["models_endpoint"] + "?preferReadOnlySession=true", target):
-            raise ValueError("Endpoint fora da allowlist")
         print(json.dumps(asyncio.run(run(target)), ensure_ascii=False, indent=2))
         return 0
     except Exception as exc:
