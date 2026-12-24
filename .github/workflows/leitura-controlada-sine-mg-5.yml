@@ -1,0 +1,43 @@
+name: Leitura pública SINE-MG — até 5 registros (somente leitura)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  leitura-publica-limitada:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      DATABASE_URL: ""
+      NEON_DATABASE_URL: ""
+      PUBLISHING_ENABLED: "false"
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - name: Baixar repositório
+        uses: actions/checkout@v4
+
+      - name: Preparar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Instalar dependências mínimas
+        run: python -m pip install "httpx>=0.27,<1" "pytest>=8,<9"
+
+      - name: Confirmar isolamento
+        shell: bash
+        run: |
+          test -z "$DATABASE_URL"
+          test -z "$NEON_DATABASE_URL"
+          test "$PUBLISHING_ENABLED" = "false"
+          test -f data/sine_mg_schema_targets.json
+          echo "Banco desconectado; publicação desativada; manifesto presente."
+
+      - name: Testes locais do leitor (sem rede)
+        run: python -m pytest tests/test_leitura_publica_sine_mg.py -q
+
+      - name: Ler no máximo cinco registros — mostrar apenas resumo
+        run: python scripts/ler_ate_5_registros_sine_mg.py --target sine_mg_public_powerbi
