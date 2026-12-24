@@ -8,68 +8,117 @@ mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 
 
+def _column(field: str) -> dict:
+    return {
+        "Column": {
+            "Expression": {"SourceRef": {"Source": "v"}},
+            "Property": field,
+        }
+    }
+
+
 def test_exact_endpoint_allowlist():
     target = {"allowed_host": "example.com", "models_path": "/public/models"}
     assert mod.allowed_url("https://example.com/public/models?preferReadOnlySession=true", target)
     assert not mod.allowed_url("https://example.com.evil/public/models?preferReadOnlySession=true", target)
     assert not mod.allowed_url("https://example.com/public/models?x=1", target)
     assert not mod.allowed_url("http://example.com/public/models?preferReadOnlySession=true", target)
+    assert not mod.allowed_url("https://example.com:444/public/models?preferReadOnlySession=true", target)
 
 
-def test_query_extraction_from_json_encoded_config():
-    config = {
-        "singleVisual": {
-            "visualType": "tableEx",
-            "projections": {"Values": [{"queryRef": "vagas_drive.municipio"}]},
-            "prototypeQuery": {
-                "Version": 2,
-                "From": [{"Name": "v", "Entity": "vagas_drive", "Type": 0}],
-                "Select": [{
-                    "Column": {
-                        "Expression": {"SourceRef": {"Source": "v"}},
-                        "Property": "município",
-                    },
-                    "Name": "v.município",
-                }],
-            },
+def test_finds_visuals_inside_json_encoded_exploration_document():
+    query = {
+        "queryState": {
+            "Values": {
+                "projections": [
+                    {"queryRef": "v.Município", "field": _column("Município")},
+                    {"queryRef": "v.Total de Vagas", "field": _column("Total de Vagas")},
+                ]
+            }
+        },
+        "From": [{"Name": "v", "Entity": "vagas drive", "Type": 0}],
+    }
+    visual = {
+        "content": json.dumps({
+            "visual": {
+                "visualType": "tableEx",
+                "query": json.dumps(query),
+            }
+        })
+    }
+    payload = {
+        "exploration": {
+            "explorationContent": json.dumps({
+                "explorationDocument": json.dumps({
+                    "pages": [{"visualContainers": [visual] }]
+                })
+            })
         }
     }
-    visual = {"config": json.dumps(config)}
-    result = mod.summarize_visual(0, visual)
-    assert result["visual_type"] == ["tableEx"]
-    assert result["query_definition_count"] == 1
-    query = result["query_definitions"][0]
-    assert query["sources"] == [{"alias": "v", "entity": "vagas_drive"}]
-    assert query["selected_fields"] == [{"field": "município", "kind": "column", "alias": "v.município"}]
 
-
-def test_filter_literals_are_never_emitted():
-    query = {
-        "From": [{"Name": "v", "Entity": "vagas_drive"}],
-        "Select": [{"Column": {"Expression": {"SourceRef": {"Source": "v"}}, "Property": "ocupação"}, "Name": "v.ocupação"}],
-        "Where": [{"Condition": {"Comparison": {"Left": {"Column": {"Expression": {"SourceRef": {"Source": "v"}}, "Property": "município"}}, "Right": {"Literal": {"Value": "MUNICIPIO-SEGREDO-123"}}}}}],
+    result = mod.summarize(payload)
+    assert result["visual_count_inspected"] == 1
+    assert result["visuals_with_query_definitions"] == 1
+    item = result["visuals"][0]
+    assert item["visual_type"] == ["tableEx"]
+    definition = item["query_definitions"][0]
+    assert definition["source_entities"] == ["vagas drive"]
+    assert {field["field"] for field in definition["selected_fields"]} == {
+        "Município", "Total de Vagas"
     }
-    result = mod.summarize_visual(0, {"query": query})
+
+
+def test_legacy_prototype_query_is_detected_without_filter_values():
+    prototype = {
+        "Version": 2,
+        "From": [{"Name": "v", "Entity": "vagas drive", "Type": 0}],
+        "Select": [{**_column("Ocupação"), "Name": "v.Ocupação"}],
+        "Where": [{"Condition": {"Comparison": {
+            "Left": _column("Município"),
+            "Right": {"Literal": {"Value": "MUNICIPIO-PRIVADO-XYZ"}},
+        }} }],
+    }
+    visual = {"config": json.dumps({"singleVisual": {
+        "visualType": "tableEx", "prototypeQuery": prototype
+    }})}
+    result = mod.summarize_visual(0, visual)
     rendered = json.dumps(result, ensure_ascii=False)
-    assert "município" in rendered
-    assert "MUNICIPIO-SEGREDO-123" not in rendered
-    assert result["query_definitions"][0]["filters"]["fields"] == ["município"]
+    assert result["query_definition_count"] == 1
+    assert "vagas drive" in rendered
+    assert "Ocupação" in rendered
+    assert "MUNICIPIO-PRIVADO-XYZ" not in rendered
 
 
-def test_summarize_page_visuals_and_never_emit_scalars():
+def test_compact_exploration_sections_remain_supported():
     payload = {"exploration": {"sections": [{"visualContainers": [
         {"config": json.dumps({"singleVisual": {"visualType": "card"}})},
-        {"config": json.dumps({"singleVisual": {"visualType": "tableEx"}})},
+        {"config": json.dumps({"singleVisual": {"visualType": "slicer"}})},
     ]}]}}
     result = mod.summarize(payload)
     assert result["visual_count_inspected"] == 2
+    assert result["visuals_with_query_definitions"] == 0
     assert result["scalar_values_emitted"] is False
     assert result["filter_literal_values_emitted"] is False
 
 
-def test_no_querydata_post_or_database_access():
+def test_parser_does_not_emit_literals_or_scalar_values():
+    query = {
+        "queryState": {"Values": {"projections": [
+            {"queryRef": "v.Ocupação", "field": _column("Ocupação")}
+        ]}},
+        "Where": [{"Literal": {"Value": "NAO-EMITIR-ESTE-VALOR"}}],
+    }
+    result = mod.summarize_visual(0, {"query": query})
+    rendered = json.dumps(result, ensure_ascii=False)
+    assert "Ocupação" in rendered
+    assert "NAO-EMITIR-ESTE-VALOR" not in rendered
+
+
+def test_script_is_metadata_only_and_never_calls_querydata_or_post():
     source = SCRIPT.read_text(encoding="utf-8").lower()
     assert "/querydata" not in source
     assert "client.post(" not in source
-    assert "DATABASE_URL" in SCRIPT.read_text(encoding="utf-8")
-    assert "records_read\": 0" in SCRIPT.read_text(encoding="utf-8")
+    assert '"database_access": false' in source
+    assert '"neon_access": false' in source
+    assert '"records_read": 0' in source
+    assert '"querydata_called": false' in source
