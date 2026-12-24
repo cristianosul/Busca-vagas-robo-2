@@ -2,6 +2,7 @@
 
 Faz um GET de modelsAndExploration e um POST de conceptualschema.
 Não chama querydata, não lê registros de vagas, não usa banco e não grava dados.
+O manifesto permanece mínimo: os caminhos fixos são definidos neste código.
 """
 from __future__ import annotations
 
@@ -17,26 +18,61 @@ import httpx
 
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = ROOT / "data" / "sine_mg_schema_targets.json"
-MAX_SCHEMA_BYTES = 1024 * 1024
+EXPECTED_HOST = "wabi-brazil-south-b-primary-api.analysis.windows.net"
+EXPECTED_MODELS_PATH = "/public/reports/87c59407-9ce3-46a1-b354-11284dbb3dab/modelsAndExploration"
+SCHEMA_PATH = "/public/reports/conceptualschema"
+MAX_REQUESTS = 2
 MAX_TABLES = 100
 MAX_COLUMNS_PER_TABLE = 100
 
 
+def normalize_target(raw_target: object) -> dict:
+    """Completa em memória o alvo do manifesto, sem alterar o arquivo.
+
+    Somente o host e o caminho público esperados são aceitos. O segundo
+    endpoint é constante e não pode ser substituído por querydata.
+    """
+    if not isinstance(raw_target, dict):
+        raise ValueError("Alvo ausente ou inválido no manifesto.")
+    target = dict(raw_target)
+    expected_models_endpoint = f"https://{EXPECTED_HOST}{EXPECTED_MODELS_PATH}"
+    if target.get("allowed_host") != EXPECTED_HOST:
+        raise ValueError("Host do manifesto não corresponde ao alvo autorizado.")
+    if target.get("models_path") != EXPECTED_MODELS_PATH:
+        raise ValueError("Caminho modelsAndExploration não autorizado.")
+    if target.get("models_endpoint") != expected_models_endpoint:
+        raise ValueError("URL modelsAndExploration não corresponde ao caminho autorizado.")
+    if not isinstance(target.get("resource_key"), str) or not target["resource_key"].strip():
+        raise ValueError("Chave pública do recurso ausente.")
+    limit = target.get("max_response_bytes")
+    if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 2 * 1024 * 1024:
+        raise ValueError("Limite de resposta ausente ou inválido.")
+    target["schema_path"] = SCHEMA_PATH
+    target["schema_endpoint"] = f"https://{EXPECTED_HOST}{SCHEMA_PATH}"
+    target["max_requests"] = MAX_REQUESTS
+    return target
+
+
 def allowed_url(url: str, target: dict, method: str) -> bool:
+    """Autoriza somente GET modelsAndExploration e POST conceptualschema."""
     try:
-        p = urlsplit(url)
+        parsed = urlsplit(url)
         common = (
-            p.scheme == "https"
-            and p.hostname == target["allowed_host"]
-            and p.port in (None, 443)
-            and p.username is None
-            and p.password is None
-            and not p.fragment
+            parsed.scheme == "https"
+            and parsed.hostname == target["allowed_host"]
+            and parsed.port in (None, 443)
+            and parsed.username is None
+            and parsed.password is None
+            and not parsed.fragment
         )
         if method == "GET":
-            return common and p.path == target["models_path"] and p.query == "preferReadOnlySession=true"
+            return (
+                common
+                and parsed.path == target["models_path"]
+                and parsed.query == "preferReadOnlySession=true"
+            )
         if method == "POST":
-            return common and p.path == target["schema_path"] and not p.query
+            return common and parsed.path == target["schema_path"] and not parsed.query
         return False
     except (ValueError, TypeError, KeyError):
         return False
@@ -59,7 +95,7 @@ def _as_items(value):
 
 
 def summarize_schema(payload: object) -> dict:
-    """Retorna só nomes de tabelas/colunas e tipos; nunca valores de linhas."""
+    """Retorna somente nomes de tabelas/colunas e tipos; nunca linhas."""
     tables_out: list[dict] = []
     structural_paths: list[dict] = []
     visited = 0
@@ -69,20 +105,13 @@ def summarize_schema(payload: object) -> dict:
         if visited >= 6000 or depth > 30:
             return
         visited += 1
-
         if isinstance(node, dict):
-            # Registra apenas a presença/quantidade de blocos estruturais.
             for key, value in node.items():
                 lower = str(key).lower()
                 child_path = f"{path}.{str(key)[:80]}"
                 if lower in {"tables", "entities", "columns", "fields", "measures"}:
                     count = len(value) if isinstance(value, (list, dict)) else None
-                    structural_paths.append({
-                        "path": child_path[:240],
-                        "kind": type(value).__name__,
-                        "count": count
-                    })
-
+                    structural_paths.append({"path": child_path[:240], "kind": type(value).__name__, "count": count})
                 if lower in {"tables", "entities"}:
                     for table_node in _as_items(value):
                         if not isinstance(table_node, dict):
@@ -108,21 +137,19 @@ def summarize_schema(payload: object) -> dict:
                             tables_out.append({
                                 "name": table_name or "(sem nome no esquema)",
                                 "columns_count_reported": len(_as_items(cols_value)),
-                                "columns": columns_out
+                                "columns": columns_out,
                             })
                             if len(tables_out) >= MAX_TABLES:
                                 break
                 for key, value in node.items():
                     if isinstance(value, (dict, list)):
                         walk(value, f"{path}.{str(key)[:80]}", depth + 1)
-
         elif isinstance(node, list):
             for index, value in enumerate(node[:1500]):
                 if isinstance(value, (dict, list)):
                     walk(value, f"{path}[{index}]", depth + 1)
 
     walk(payload)
-    # Deduplica nomes repetidos que possam surgir em cópias internas do mesmo modelo.
     unique = {}
     for table in tables_out:
         key = table["name"]
@@ -135,7 +162,7 @@ def summarize_schema(payload: object) -> dict:
         "tables": list(unique.values())[:MAX_TABLES],
         "structural_blocks": structural_paths[:300],
         "schema_only": True,
-        "row_values_included": False
+        "row_values_included": False,
     }
 
 
@@ -151,7 +178,7 @@ async def _read_limited(response: httpx.Response, maximum: int) -> bytes:
 async def run(target: dict) -> dict:
     result = {
         "target_id": "sine_mg_public_powerbi",
-        "request_limit": 2,
+        "request_limit": MAX_REQUESTS,
         "requests_expected": ["GET modelsAndExploration", "POST conceptualschema"],
         "querydata_called": False,
         "table_rows_read": False,
@@ -160,25 +187,24 @@ async def run(target: dict) -> dict:
         "neon_access": False,
         "writes_performed": False,
         "candidates_created": False,
-        "publishing_enabled": False
+        "publishing_enabled": False,
     }
     headers = {
-        "User-Agent": "SINE-MG-Public-Schema-Audit/1.0",
+        "User-Agent": "SINE-MG-Public-Schema-Audit/1.1",
         "Accept": "application/json",
         "X-PowerBI-ResourceKey": target["resource_key"],
         "Referer": "https://app.powerbi.com/",
         "ActivityId": str(uuid.uuid4()),
-        "RequestId": str(uuid.uuid4())
+        "RequestId": str(uuid.uuid4()),
     }
     timeout = httpx.Timeout(30.0, connect=15.0)
-
     async with httpx.AsyncClient(timeout=timeout, follow_redirects=False, headers=headers) as client:
         models_url = target["models_endpoint"] + "?preferReadOnlySession=true"
         async with client.stream("GET", models_url) as response:
             result["models_http_status"] = response.status_code
             if not allowed_url(str(response.request.url), target, "GET"):
                 raise ValueError("GET fora da allowlist exata.")
-            if not 200 <= response.status_code < 300:
+            if response.status_code != 200:
                 raise RuntimeError(f"modelsAndExploration respondeu HTTP {response.status_code}.")
             raw = await _read_limited(response, target["max_response_bytes"])
         models_payload = json.loads(raw.decode("utf-8-sig"))
@@ -188,19 +214,15 @@ async def run(target: dict) -> dict:
         model_id = models[0].get("id")
         if not isinstance(model_id, (str, int)) or isinstance(model_id, bool):
             raise ValueError("ID do modelo ausente ou inválido.")
-
-        schema_body = {"modelIds": [model_id]}
-        schema_url = target["schema_endpoint"]
-        async with client.stream("POST", schema_url, json=schema_body) as response:
+        async with client.stream("POST", target["schema_endpoint"], json={"modelIds": [model_id]}) as response:
             result["schema_http_status"] = response.status_code
             if not allowed_url(str(response.request.url), target, "POST"):
                 raise ValueError("POST fora da allowlist exata.")
-            if not 200 <= response.status_code < 300:
+            if response.status_code != 200:
                 body = await _read_limited(response, 4096)
                 result["schema_error_excerpt"] = body.decode("utf-8", errors="replace")[:800]
                 raise RuntimeError(f"conceptualschema respondeu HTTP {response.status_code}.")
             schema_raw = await _read_limited(response, target["max_response_bytes"])
-
         schema_payload = json.loads(schema_raw.decode("utf-8-sig"))
         result["models_body_bytes"] = len(raw)
         result["schema_body_bytes"] = len(schema_raw)
@@ -216,33 +238,28 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--target", required=True)
     args = parser.parse_args()
-    manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
-    target = manifest.get("targets", {}).get(args.target)
-    if not isinstance(target, dict) or target.get("max_requests") != 2:
-        print(json.dumps({"error": "Alvo não autorizado."}, ensure_ascii=False))
-        return 2
-    if not allowed_url(target["models_endpoint"] + "?preferReadOnlySession=true", target, "GET"):
-        print(json.dumps({"error": "URL GET fora da allowlist."}, ensure_ascii=False))
-        return 2
-    if not allowed_url(target["schema_endpoint"], target, "POST"):
-        print(json.dumps({"error": "URL POST fora da allowlist."}, ensure_ascii=False))
-        return 2
     try:
-        result = asyncio.run(run(target))
-        print(json.dumps(result, ensure_ascii=False, indent=2))
+        manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
+        raw_target = manifest.get("targets", {}).get(args.target)
+        target = normalize_target(raw_target)
+        if not allowed_url(target["models_endpoint"] + "?preferReadOnlySession=true", target, "GET"):
+            raise ValueError("URL GET fora da allowlist.")
+        if not allowed_url(target["schema_endpoint"], target, "POST"):
+            raise ValueError("URL POST fora da allowlist.")
+        output = asyncio.run(run(target))
+        print(json.dumps(output, ensure_ascii=False, indent=2))
         return 0
     except Exception as exc:
         print(json.dumps({
             "target_id": "sine_mg_public_powerbi",
-            "error": f"{type(exc).__name__}: {str(exc)[:800]}",
+            "error": f"{type(exc).__name__}: {str(exc)[:500]}",
+            "request_limit": MAX_REQUESTS,
             "querydata_called": False,
-            "table_rows_read": False,
             "records_read": 0,
             "database_access": False,
             "neon_access": False,
             "writes_performed": False,
-            "candidates_created": False,
-            "publishing_enabled": False
+            "publishing_enabled": False,
         }, ensure_ascii=False, indent=2))
         return 1
 
