@@ -27,22 +27,32 @@ def header():
     return {"S": [{"N": "G0", "T": 2}]}
 
 
-def make_target_card(cache=None, query_ref=None):
+def make_target_card(cache=None, query_ref=None, entity=None, property_name=None, aggregation=3, visual_type="card"):
+    column = {
+        "Expression": {"SourceRef": {"Entity": entity or M.ENTITY}},
+        "Property": property_name or M.PROPERTY,
+    }
+    field = {"Aggregation": {"Expression": {"Column": column}, "Function": aggregation}}
     container = {
         "content": json.dumps({"visual": {
-            "visualType": "card",
+            "visualType": visual_type,
             "query": {"queryState": {"Values": {"projections": [{
-                "field": {"Column": {
-                    "Expression": {"SourceRef": {"Entity": M.ENTITY}},
-                    "Property": M.PROPERTY,
-                }},
+                "field": field,
                 "queryRef": query_ref or M.QUERY_NAME,
             }]}}},
         }}),
     }
     if cache is not None:
-        container["dataBinaryBase64Encoded"] = base64.b64encode(gzip.compress(json.dumps(cache).encode())).decode()
+        container["dataBinaryBase64Encoded"] = base64.b64encode(
+            gzip.compress(json.dumps(cache).encode())
+        ).decode()
     return container
+
+
+def metadata_with_pages(*pages):
+    return {"exploration": {"explorationContent": {"explorationDocument": {
+        "pages": [{"visualContainers": page} for page in pages]
+    }}}}
 
 
 def test_query_reproduces_exact_card_min_aggregation_and_one_data_row():
@@ -90,11 +100,9 @@ def test_identifies_explicit_null_mask_on_data_row():
 
 
 def test_resolves_only_the_selected_field_dictionary():
-    row = {"C": [0]}
-    result = M.inspect_single_value(response([header(), row], {"D0": ["23 de dezembro de 2026"]}))
-    # Header DN is required for dictionary lookup.
-    row_with_dict = {"S": [{"N": "G0", "T": 1, "DN": "D0"}]}
-    result = M.inspect_single_value(response([row_with_dict, {"C": [0]}], {"D0": ["23 de dezembro de 2026"]}))
+    result = M.inspect_single_value(response([
+        {"S": [{"N": "G0", "T": 1, "DN": "D0"}]}, {"C": [0]}
+    ], {"D0": ["23 de dezembro de 2026"]}))
     assert result["last_update_value"] == "23 de dezembro de 2026"
 
 
@@ -105,7 +113,9 @@ def test_rejects_unrequested_field_or_aggregation():
 
 
 def test_rejects_multiple_data_rows_even_when_header_is_separate():
-    result = M.inspect_single_value(response([header(), {"C": ["23 de dezembro de 2026"]}, {"C": ["24 de dezembro de 2026"]}]))
+    result = M.inspect_single_value(response([
+        header(), {"C": ["23 de dezembro de 2026"]}, {"C": ["24 de dezembro de 2026"]}
+    ]))
     assert result["response_state"] == "estrutura_inesperada"
 
 
@@ -116,23 +126,56 @@ def test_exact_url_allowlist():
     assert not M.allowed_url("https://example.com" + M.QUERYDATA_PATH + "?synchronous=true", "POST")
 
 
-def test_visual_cache_only_accepts_exact_target_card_at_known_index():
+def test_finds_exact_card_without_using_visual_position():
     cache = response([header(), {"C": ["23 de dezembro de 2026"]}])
-    visuals = [{} for _ in range(M.TARGET_VISUAL_INDEX)] + [make_target_card(cache)]
-    metadata = {"exploration": {"explorationContent": {"explorationDocument": {
-        "pages": [{"visualContainers": visuals}]
-    }}}}
+    metadata = metadata_with_pages([{}, {}, make_target_card(cache)])
     diagnosis, info = M.inspect_visual_cache(metadata, M.MAX_BYTES)
     assert diagnosis["last_update_value"] == "23 de dezembro de 2026"
     assert info["target_visual_confirmed"] is True
     assert info["visual_cache_used"] is True
+    assert info["matching_visual_count"] == 1
 
 
-def test_visual_cache_rejects_card_without_exact_query_reference():
-    visuals = [{} for _ in range(M.TARGET_VISUAL_INDEX)] + [make_target_card(query_ref="another.field")]
-    metadata = {"exploration": {"explorationContent": {"explorationDocument": {
-        "pages": [{"visualContainers": visuals}]
-    }}}}
+def test_finds_exact_card_across_pages():
+    cache = response([header(), {"C": ["23 de dezembro de 2026"]}])
+    metadata = metadata_with_pages([{}, {}], [make_target_card(cache)])
+    diagnosis, info = M.inspect_visual_cache(metadata, M.MAX_BYTES)
+    assert diagnosis["last_update_value"] == "23 de dezembro de 2026"
+    assert info["target_visual_confirmed"] is True
+
+
+def test_rejects_card_with_wrong_query_reference():
+    metadata = metadata_with_pages([make_target_card(query_ref="another.field")])
     diagnosis, info = M.inspect_visual_cache(metadata, M.MAX_BYTES)
     assert diagnosis is None
     assert info["target_visual_confirmed"] is False
+
+
+def test_rejects_card_with_wrong_entity_property_or_aggregation():
+    for bad in (
+        make_target_card(entity="Ocupação"),
+        make_target_card(property_name="Ocupação"),
+        make_target_card(aggregation=0),
+    ):
+        assert not M.is_exact_update_card(bad)
+
+
+def test_rejects_visual_that_is_not_a_card():
+    assert not M.is_exact_update_card(make_target_card(visual_type="table"))
+
+
+def test_ambiguous_duplicate_cards_fail_closed():
+    metadata = metadata_with_pages([make_target_card(), make_target_card()])
+    diagnosis, info = M.inspect_visual_cache(metadata, M.MAX_BYTES)
+    assert diagnosis is None
+    assert info["target_visual_confirmed"] is False
+    assert info["visual_cache_status"] == "visual_alvo_ambiguo"
+    assert info["matching_visual_count"] == 2
+
+
+def test_unrelated_visual_cache_is_never_used():
+    unrelated = {"dataBinaryBase64Encoded": base64.b64encode(gzip.compress(b'{"private":"other visual"}')).decode()}
+    unrelated["content"] = json.dumps({"visual": {"visualType": "card", "query": {"queryState": {}}}})
+    diagnosis, info = M.inspect_visual_cache(metadata_with_pages([unrelated]), M.MAX_BYTES)
+    assert diagnosis is None
+    assert info["visual_cache_present"] is False
