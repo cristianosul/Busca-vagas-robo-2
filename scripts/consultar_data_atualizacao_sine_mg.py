@@ -33,6 +33,8 @@ QUERY_NAME = f"Min({ENTITY}.{PROPERTY})"
 MAX_BYTES = 1_048_576
 MAX_PAGES_TO_INSPECT = 20
 MAX_VISUALS_TO_INSPECT = 500
+MAX_VISUAL_LISTS_TO_INSPECT = 60
+MAX_STRUCTURE_NODES = 8_000
 
 
 def validate_target(raw: object) -> dict[str, Any]:
@@ -143,14 +145,31 @@ def _is_exact_min_column(field: Any) -> bool:
 
 
 def _visual_parts(container: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Return the visual definition and its content without touching its cache."""
     if not isinstance(container, dict):
         return {}, {}
     content = decode_json_string(container.get("content"))
     content = content if isinstance(content, dict) else {}
+    config = decode_json_string(container.get("config"))
+    config = config if isinstance(config, dict) else {}
+
     visual = decode_json_string(content.get("visual"))
     if not isinstance(visual, dict):
         visual = decode_json_string(container.get("visual"))
-    return (visual if isinstance(visual, dict) else {}), content
+    if not isinstance(visual, dict):
+        visual = decode_json_string(config.get("singleVisual"))
+    if not isinstance(visual, dict):
+        visual = {}
+
+    # Query state can be serialized beside the visual definition rather than
+    # inside it. Copy only this metadata; never traverse or decode the cache.
+    if "query" not in visual:
+        query = decode_json_string(content.get("query"))
+        if not isinstance(query, dict):
+            query = decode_json_string(container.get("query"))
+        if isinstance(query, dict):
+            visual = {**visual, "query": query}
+    return visual, content
 
 
 def is_exact_update_card(container: Any) -> bool:
@@ -176,26 +195,83 @@ def is_exact_update_card(container: Any) -> bool:
     return exact_projection_count == 1
 
 
+def _walk_bounded(value: Any, max_nodes: int = MAX_STRUCTURE_NODES):
+    """Walk JSON metadata only; callers extract named visualContainers arrays."""
+    stack = [value]
+    seen = 0
+    while stack and seen < max_nodes:
+        current = decode_json_string(stack.pop())
+        seen += 1
+        yield current
+        if isinstance(current, dict):
+            stack.extend(reversed(list(current.values())))
+        elif isinstance(current, list):
+            stack.extend(reversed(current))
+
+
+def _collect_visual_lists(metadata: dict[str, Any]) -> tuple[list[list[Any]], bool]:
+    exploration = decode_json_string(metadata.get("exploration"))
+    if not isinstance(exploration, dict):
+        return [], False
+
+    # Prefer one authoritative representation at a time. Combining the compact
+    # sections index with PBIR pages can count the same report twice; deduping
+    # equal-looking lists would instead hide two genuinely duplicated cards.
+    content = decode_json_string(exploration.get("explorationContent"))
+    if isinstance(content, dict):
+        document = decode_json_string(content.get("explorationDocument"))
+        pages = decode_json_string(document.get("pages")) if isinstance(document, dict) else None
+        if isinstance(pages, list):
+            overflow = len(pages) > MAX_PAGES_TO_INSPECT
+            lists = []
+            for page_raw in pages[:MAX_PAGES_TO_INSPECT]:
+                page = decode_json_string(page_raw)
+                visuals = decode_json_string(page.get("visualContainers")) if isinstance(page, dict) else None
+                if isinstance(visuals, list):
+                    lists.append(visuals)
+            return lists, overflow
+
+        # Fallback for Power BI versions that nest named visual arrays in the
+        # explorationContent document rather than exposing document.pages.
+        lists: list[list[Any]] = []
+        overflow = False
+        nodes_seen = 0
+        for node in _walk_bounded(content):
+            nodes_seen += 1
+            if isinstance(node, dict) and "visualContainers" in node:
+                visuals = decode_json_string(node.get("visualContainers"))
+                if isinstance(visuals, list):
+                    if len(lists) >= MAX_VISUAL_LISTS_TO_INSPECT:
+                        overflow = True
+                        break
+                    lists.append(visuals)
+            if nodes_seen >= MAX_STRUCTURE_NODES:
+                overflow = True
+                break
+        if lists or overflow:
+            return lists, overflow
+
+    # Compact exploration index: sections[*].visualContainers.
+    sections = decode_json_string(exploration.get("sections"))
+    if isinstance(sections, list):
+        overflow = len(sections) > MAX_PAGES_TO_INSPECT
+        lists = []
+        for section_raw in sections[:MAX_PAGES_TO_INSPECT]:
+            section = decode_json_string(section_raw)
+            visuals = decode_json_string(section.get("visualContainers")) if isinstance(section, dict) else None
+            if isinstance(visuals, list):
+                lists.append(visuals)
+        return lists, overflow
+    return [], False
+
 def find_target_visual(metadata: Any) -> tuple[dict[str, Any] | None, int, bool, int]:
-    """Retorna visual somente quando há exatamente um match, limitado a metadados."""
+    """Find one exact card across supported Power BI page/section structures."""
     if not isinstance(metadata, dict):
         return None, 0, False, 0
-    exploration = decode_json_string(metadata.get("exploration"))
-    content = decode_json_string(exploration.get("explorationContent")) if isinstance(exploration, dict) else None
-    document = decode_json_string(content.get("explorationDocument")) if isinstance(content, dict) else None
-    pages = decode_json_string(document.get("pages")) if isinstance(document, dict) else None
-    if not isinstance(pages, list):
-        return None, 0, False, 0
-
+    visual_lists, list_overflow = _collect_visual_lists(metadata)
     matches: list[dict[str, Any]] = []
     inspected = 0
-    seen_lists: set[int] = set()
-    for page_raw in pages[:MAX_PAGES_TO_INSPECT]:
-        page = decode_json_string(page_raw)
-        visuals = decode_json_string(page.get("visualContainers")) if isinstance(page, dict) else None
-        if not isinstance(visuals, list) or id(visuals) in seen_lists:
-            continue
-        seen_lists.add(id(visuals))
+    for visuals in visual_lists:
         for visual_raw in visuals:
             inspected += 1
             if inspected > MAX_VISUALS_TO_INSPECT:
@@ -205,8 +281,9 @@ def find_target_visual(metadata: Any) -> tuple[dict[str, Any] | None, int, bool,
                 matches.append(visual_container)
                 if len(matches) > 1:
                     return None, len(matches), False, inspected
+    if list_overflow:
+        return None, len(matches), True, inspected
     return (matches[0] if len(matches) == 1 else None), len(matches), False, inspected
-
 
 def decode_visual_cache(encoded: str, limit: int) -> dict[str, Any]:
     if not isinstance(encoded, str) or not encoded or len(encoded) > limit * 2:
