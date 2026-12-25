@@ -179,3 +179,84 @@ def test_unrelated_visual_cache_is_never_used():
     diagnosis, info = M.inspect_visual_cache(metadata_with_pages([unrelated]), M.MAX_BYTES)
     assert diagnosis is None
     assert info["visual_cache_present"] is False
+
+
+def metadata_with_sections(*sections):
+    return {"exploration": {"sections": [
+        {"visualContainers": section} for section in sections
+    ]}}
+
+
+def test_finds_exact_card_in_compact_exploration_sections():
+    cache = response([header(), {"C": ["23 de dezembro de 2026"]}])
+    metadata = metadata_with_sections([{}, make_target_card(cache)])
+    diagnosis, info = M.inspect_visual_cache(metadata, M.MAX_BYTES)
+    assert diagnosis["last_update_value"] == "23 de dezembro de 2026"
+    assert info["target_visual_confirmed"] is True
+    assert info["visual_cache_used"] is True
+
+
+def test_finds_exact_card_in_nested_exploration_content_visual_containers():
+    cache = response([header(), {"C": ["23 de dezembro de 2026"]}])
+    metadata = {"exploration": {"explorationContent": json.dumps({
+        "report": {"pages": [{"visualContainers": [make_target_card(cache)]}]}
+    })}}
+    diagnosis, info = M.inspect_visual_cache(metadata, M.MAX_BYTES)
+    assert diagnosis["last_update_value"] == "23 de dezembro de 2026"
+    assert info["target_visual_confirmed"] is True
+
+
+def test_duplicate_representation_of_same_visual_list_is_counted_once():
+    card = make_target_card(response([header(), {"C": ["23 de dezembro de 2026"]}]))
+    same_list = [card]
+    metadata = {"exploration": {
+        "sections": [{"visualContainers": same_list}],
+        "explorationContent": {"explorationDocument": {"pages": [
+            {"visualContainers": same_list}
+        ]}},
+    }}
+    diagnosis, info = M.inspect_visual_cache(metadata, M.MAX_BYTES)
+    assert diagnosis["last_update_value"] == "23 de dezembro de 2026"
+    assert info["matching_visual_count"] == 1
+
+
+def test_duplicate_exact_cards_across_sections_and_pages_fail_closed():
+    metadata = metadata_with_sections([make_target_card()], [make_target_card()])
+    diagnosis, info = M.inspect_visual_cache(metadata, M.MAX_BYTES)
+    assert diagnosis is None
+    assert info["matching_visual_count"] == 2
+    assert info["visual_cache_status"] == "visual_alvo_ambiguo"
+
+
+def test_supports_single_visual_config_with_separate_query_metadata():
+    card = {
+        "config": json.dumps({"singleVisual": {"visualType": "card"}}),
+        "query": json.dumps({"queryState": {"Values": {"projections": [{
+            "field": {
+                "Aggregation": {"Expression": {"Column": {
+                    "Expression": {"SourceRef": {"Entity": M.ENTITY}},
+                    "Property": M.PROPERTY,
+                }}, "Function": 3},
+            },
+            "queryRef": M.QUERY_NAME,
+        }]}}}),
+        "dataBinaryBase64Encoded": base64.b64encode(gzip.compress(
+            json.dumps(response([header(), {"C": ["23 de dezembro de 2026"]}])).encode()
+        )).decode(),
+    }
+    diagnosis, info = M.inspect_visual_cache(metadata_with_sections([card]), M.MAX_BYTES)
+    assert diagnosis["last_update_value"] == "23 de dezembro de 2026"
+    assert info["target_visual_confirmed"] is True
+
+
+def test_visual_list_limit_fails_closed_without_reading_cache():
+    old = M.MAX_PAGES_TO_INSPECT
+    try:
+        M.MAX_PAGES_TO_INSPECT = 1
+        metadata = metadata_with_sections([{}], [make_target_card()])
+        diagnosis, info = M.inspect_visual_cache(metadata, M.MAX_BYTES)
+        assert diagnosis is None
+        assert info["target_visual_confirmed"] is False
+        assert info["visual_cache_status"] == "limite_de_visuais_inspecionados"
+    finally:
+        M.MAX_PAGES_TO_INSPECT = old
