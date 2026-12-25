@@ -9,22 +9,32 @@ M = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(M)
 
 
-def response(dm0, value_dicts=None):
+def response(dm0, value_dicts=None, selected_name=None):
     dataset = {"PH": [{"DM0": dm0}]}
     if value_dicts is not None:
         dataset["ValueDicts"] = value_dicts
+    label = selected_name or M.QUERY_NAME
     return {"results": [{"result": {"data": {
-        "descriptor": {"Select": [{"Name": M.PROPERTY, "Value": "v"}]},
+        "descriptor": {"Select": [{"Name": label, "Value": label}]},
         "dsr": {"DS": [dataset]},
     }}}]}
 
 
-def test_query_is_one_field_and_one_row():
+def test_query_reproduces_exact_card_min_aggregation_and_one_row():
     payload = M.build_payload("model", "dataset", "report")
     command = payload["queries"][0]["Query"]["Commands"][0]["SemanticQueryDataShapeCommand"]
-    assert command["Query"]["From"] == [{"Name": "u", "Entity": M.ENTITY, "Type": 0}]
-    assert len(command["Query"]["Select"]) == 1
-    assert command["Query"]["Select"][0]["Name"] == M.PROPERTY
+    query = command["Query"]
+    assert query["From"] == [{"Name": "u", "Entity": M.ENTITY, "Type": 0}]
+    assert len(query["Select"]) == 1
+    selected = query["Select"][0]
+    assert selected["Name"] == M.QUERY_NAME
+    assert selected["Aggregation"] == {
+        "Expression": {"Column": {
+            "Expression": {"SourceRef": {"Source": "u"}},
+            "Property": M.PROPERTY,
+        }},
+        "Function": 3,
+    }
     assert command["Binding"]["DataReduction"]["Primary"]["Window"]["Count"] == 1
 
 
@@ -35,36 +45,35 @@ def test_identifies_no_rows():
 
 
 def test_identifies_explicit_null_mask():
-    row = {"S": [{"N": "v"}], "Ø": 1}
+    row = {"S": [{"N": M.QUERY_NAME}], "Ø": 1}
     result = M.inspect_single_value(response([row]))
     assert result["response_state"] == "uma_linha_com_valor_em_branco"
     assert result["response_structure"]["null_mask_marks_field"] is True
 
 
 def test_identifies_omitted_cell_in_compact_row():
-    row = {"S": [{"N": "v"}]}
+    row = {"S": [{"N": M.QUERY_NAME}]}
     result = M.inspect_single_value(response([row]))
     assert result["response_state"] == "uma_linha_com_celula_omitida"
     assert result["last_update_value"] is None
 
 
 def test_extracts_only_requested_scalar():
-    row = {"S": [{"N": "v"}], "C": ["24 de dezembro de 2026"]}
+    row = {"S": [{"N": M.QUERY_NAME}], "C": ["23 de dezembro de 2026"]}
     result = M.inspect_single_value(response([row]))
     assert result["response_state"] == "valor_encontrado"
-    assert result["last_update_value"] == "24 de dezembro de 2026"
+    assert result["last_update_value"] == "23 de dezembro de 2026"
 
 
 def test_resolves_only_selected_field_dictionary():
-    row = {"S": [{"N": "v", "DN": "D0"}], "C": [0]}
-    result = M.inspect_single_value(response([row], {"D0": ["25 de dezembro de 2026"]}))
-    assert result["last_update_value"] == "25 de dezembro de 2026"
+    row = {"S": [{"N": M.QUERY_NAME, "DN": "D0"}], "C": [0]}
+    result = M.inspect_single_value(response([row], {"D0": ["23 de dezembro de 2026"]}))
+    assert result["last_update_value"] == "23 de dezembro de 2026"
 
 
-def test_rejects_unrequested_field():
-    payload = response([{ "S": [{"N": "v"}], "C": ["Operador"] }])
-    payload["results"][0]["result"]["data"]["descriptor"]["Select"][0]["Name"] = "Ocupação"
-    result = M.inspect_single_value(payload)
+def test_rejects_unrequested_field_or_aggregation():
+    row = {"S": [{"N": M.QUERY_NAME}], "C": ["não deve aparecer"]}
+    result = M.inspect_single_value(response([row], selected_name="Ocupação"))
     assert result["response_state"] == "estrutura_inesperada"
     assert result["last_update_value"] is None
 
