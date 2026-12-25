@@ -1,5 +1,5 @@
 from __future__ import annotations
-"""Consulta somente o valor do campo público Última atualização do SINE-MG."""
+"""Diagnóstico mínimo e somente leitura do campo público Última atualização do SINE-MG."""
 import argparse
 import asyncio
 import json
@@ -103,69 +103,138 @@ async def bounded_body(response: httpx.Response, limit: int) -> bytes:
     return bytes(body)
 
 
-def extract_single_value(payload: dict[str, Any]) -> Any:
-    """Extrai no máximo a primeira célula da única coluna solicitada."""
-    results = payload.get("results")
-    if not isinstance(results, list) or not results:
-        raise ValueError("Power BI não retornou results.")
-    result = results[0].get("result") if isinstance(results[0], dict) else None
+def _inconclusive(reason: str, shape: dict[str, Any] | None = None) -> dict[str, Any]:
+    return {
+        "response_state": "estrutura_inesperada",
+        "diagnostic_reason": reason,
+        "last_update_value": None,
+        "response_structure": shape or {},
+    }
+
+
+def inspect_single_value(payload: dict[str, Any]) -> dict[str, Any]:
+    """Inspeciona somente a célula da única coluna autorizada; nunca imprime linhas brutas."""
+    shape: dict[str, Any] = {"result_count": 0}
+    results = payload.get("results") if isinstance(payload, dict) else None
+    if not isinstance(results, list):
+        return _inconclusive("lista_results_ausente", shape)
+    shape["result_count"] = len(results)
+    if len(results) != 1 or not isinstance(results[0], dict):
+        return _inconclusive("quantidade_de_resultados_diferente_de_um", shape)
+
+    result = results[0].get("result")
     data = result.get("data") if isinstance(result, dict) else None
+    shape["data_block_present"] = isinstance(data, dict)
     if not isinstance(data, dict):
-        raise ValueError("Resposta sem bloco de dados.")
+        return _inconclusive("bloco_de_dados_ausente", shape)
 
     descriptor = data.get("descriptor")
     selects = descriptor.get("Select") if isinstance(descriptor, dict) else None
+    shape["selected_column_count"] = len(selects) if isinstance(selects, list) else 0
     if not isinstance(selects, list) or len(selects) != 1 or not isinstance(selects[0], dict):
-        raise ValueError("Resposta não contém exatamente uma coluna.")
-    if (selects[0].get("Name") or selects[0].get("Value")) != PROPERTY:
-        raise ValueError("Coluna retornada não autorizada.")
+        return _inconclusive("descritor_nao_contem_uma_coluna", shape)
+    selected_name = selects[0].get("Name") or selects[0].get("Value")
+    shape["requested_field_confirmed"] = selected_name == PROPERTY
+    if selected_name != PROPERTY:
+        return _inconclusive("coluna_retornada_nao_corresponde_ao_campo_autorizado", shape)
 
     dsr = data.get("dsr")
     datasets = dsr.get("DS") if isinstance(dsr, dict) else None
-    if not isinstance(datasets, list) or not datasets or not isinstance(datasets[0], dict):
-        raise ValueError("Resposta sem conjunto de dados.")
+    shape["dataset_count"] = len(datasets) if isinstance(datasets, list) else 0
+    if not isinstance(datasets, list) or len(datasets) != 1 or not isinstance(datasets[0], dict):
+        return _inconclusive("conjunto_de_dados_ausente_ou_inesperado", shape)
+
     dataset = datasets[0]
-    ph = dataset.get("PH")
-    if not isinstance(ph, list) or not ph or not isinstance(ph[0], dict):
-        raise ValueError("Resposta sem bloco de valores.")
-    rows = ph[0].get("DM0")
-    if not isinstance(rows, list) or not rows:
-        return None
+    phases = dataset.get("PH")
+    shape["phase_count"] = len(phases) if isinstance(phases, list) else 0
+    if not isinstance(phases, list) or len(phases) != 1 or not isinstance(phases[0], dict):
+        return _inconclusive("bloco_de_valores_ausente_ou_inesperado", shape)
+
+    rows = phases[0].get("DM0")
+    shape["dm0_present"] = isinstance(rows, list)
+    shape["dm0_record_count"] = len(rows) if isinstance(rows, list) else 0
+    if not isinstance(rows, list):
+        return _inconclusive("lista_de_registros_ausente", shape)
+    if not rows:
+        return {
+            "response_state": "nenhuma_linha",
+            "diagnostic_reason": "A consulta retornou zero registros para a entidade/campo solicitados.",
+            "last_update_value": None,
+            "response_structure": shape,
+        }
 
     row = rows[0]
-    if not isinstance(row, dict) or not isinstance(row.get("S"), list) or len(row["S"]) != 1:
-        raise ValueError("Resposta não contém uma linha de uma coluna.")
+    if not isinstance(row, dict):
+        return _inconclusive("primeiro_registro_nao_e_objeto", shape)
+    structure = row.get("S")
+    shape["first_record_has_structure"] = isinstance(structure, list)
+    shape["first_record_column_count"] = len(structure) if isinstance(structure, list) else 0
+    if not isinstance(structure, list) or len(structure) != 1 or not isinstance(structure[0], dict):
+        return _inconclusive("estrutura_nao_confirma_uma_coluna", shape)
+
     copy_mask, null_mask = row.get("R", 0), row.get("Ø", 0)
-    if not isinstance(copy_mask, int) or not isinstance(null_mask, int):
-        raise ValueError("Máscaras de compactação inválidas.")
+    if (not isinstance(copy_mask, int) or isinstance(copy_mask, bool)
+            or not isinstance(null_mask, int) or isinstance(null_mask, bool)):
+        return _inconclusive("mascaras_de_compactacao_invalidas", shape)
+    shape["copy_mask_marks_field"] = bool(copy_mask & 1)
+    shape["null_mask_marks_field"] = bool(null_mask & 1)
     if copy_mask & 1:
-        raise ValueError("Valor depende de linha anterior; leitura interrompida.")
+        return _inconclusive("valor_herdado_de_registro_anterior_nao_esperado_em_janela_de_uma_linha", shape)
     if null_mask & 1:
-        return None
+        shape["first_record_has_cells"] = "C" in row
+        shape["first_record_cell_count"] = len(row["C"]) if isinstance(row.get("C"), list) else 0
+        return {
+            "response_state": "uma_linha_com_valor_em_branco",
+            "diagnostic_reason": "A máscara do Power BI marca a única célula solicitada como nula.",
+            "last_update_value": None,
+            "response_structure": shape,
+        }
 
-    cells = row.get("C", [])
-    if not isinstance(cells, list):
-        raise ValueError("Células inválidas.")
-    if not cells:
-        return None
+    cells = row.get("C")
+    shape["first_record_has_cells"] = isinstance(cells, list)
+    shape["first_record_cell_count"] = len(cells) if isinstance(cells, list) else 0
+    # O formato compacto do Power BI pode omitir células nulas finais.
+    if cells is None or cells == []:
+        return {
+            "response_state": "uma_linha_com_celula_omitida",
+            "diagnostic_reason": "Existe um registro para a coluna solicitada, mas a célula foi omitida na resposta compactada; isso é compatível com valor em branco.",
+            "last_update_value": None,
+            "response_structure": shape,
+        }
+    if not isinstance(cells, list) or len(cells) != 1:
+        return _inconclusive("quantidade_de_celulas_diferente_de_uma", shape)
 
-    value = cells[0]
-    dict_name = row["S"][0].get("DN")
+    value: Any = cells[0]
+    dict_name = structure[0].get("DN")
     value_dicts = dataset.get("ValueDicts", {})
     dictionary = value_dicts.get(dict_name) if isinstance(value_dicts, dict) and isinstance(dict_name, str) else None
     if isinstance(dictionary, list) and isinstance(value, int) and not isinstance(value, bool):
-        if 0 <= value < len(dictionary):
-            value = dictionary[value]
-    if value is None or isinstance(value, (str, int, float, bool)):
-        return value
-    raise ValueError("Valor não escalar; não será exibido.")
+        if not 0 <= value < len(dictionary):
+            return _inconclusive("indice_de_dicionario_fora_do_intervalo", shape)
+        value = dictionary[value]
+
+    if value is None:
+        return {
+            "response_state": "uma_linha_com_valor_em_branco",
+            "diagnostic_reason": "A única célula solicitada veio explicitamente nula.",
+            "last_update_value": None,
+            "response_structure": shape,
+        }
+    if isinstance(value, (str, int, float)) and not isinstance(value, bool):
+        return {
+            "response_state": "valor_encontrado",
+            "diagnostic_reason": "A consulta retornou um valor escalar para o campo solicitado.",
+            "last_update_value": value,
+            "response_structure": shape,
+        }
+    return _inconclusive("valor_em_formato_nao_escalar", shape)
 
 
 async def run(target: dict[str, Any]) -> dict[str, Any]:
     target = validate_target(target)
     limit = min(target["max_response_bytes"], MAX_BYTES)
     headers = {
-        "User-Agent": "SINE-MG-Public-Date-ReadOnly-Audit/1.0",
+        "User-Agent": "SINE-MG-Public-Date-ReadOnly-Diagnostic/1.1",
         "Accept": "application/json",
         "Content-Type": "application/json;charset=UTF-8",
         "X-PowerBI-ResourceKey": target["resource_key"],
@@ -197,7 +266,8 @@ async def run(target: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(dataset_id, str) or not dataset_id.strip():
             raise ValueError("ID do conjunto de dados ausente.")
 
-        payload = build_payload(model_id, dataset_id, MODELS_PATH.split("/")[3])
+        report_id = MODELS_PATH.split("/")[3]
+        payload = build_payload(model_id, dataset_id, report_id)
         query = payload["queries"][0]["Query"]["Commands"][0]["SemanticQueryDataShapeCommand"]["Query"]
         if (
             query["From"] != [{"Name": "u", "Entity": ENTITY, "Type": 0}]
@@ -214,14 +284,13 @@ async def run(target: dict[str, Any]) -> dict[str, Any]:
                 raise RuntimeError(f"querydata HTTP {response.status_code}.")
             query_raw = await bounded_body(response, limit)
 
-    value = extract_single_value(json.loads(query_raw.decode("utf-8-sig")))
+    diagnosis = inspect_single_value(json.loads(query_raw.decode("utf-8-sig")))
     return {
-        "status": "success",
+        "status": "success" if diagnosis["response_state"] != "estrutura_inesperada" else "inconclusive",
         "entity_queried": ENTITY,
         "field_queried": PROPERTY,
         "maximum_rows_requested": 1,
-        "values_returned": 0 if value is None else 1,
-        "last_update_value": value,
+        **diagnosis,
         "requests": {"GET modelsAndExploration": 1, "POST querydata": 1},
         "database_access": False,
         "neon_access": False,
@@ -243,7 +312,7 @@ def main() -> int:
         raw_target = manifest.get("targets", {}).get(args.target)
         result = asyncio.run(run(validate_target(raw_target)))
         print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
-        return 0
+        return 0 if result["status"] == "success" else 2
     except Exception as exc:
         print(json.dumps({
             "status": "blocked_or_failed",
