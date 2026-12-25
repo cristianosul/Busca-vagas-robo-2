@@ -1,22 +1,21 @@
 from __future__ import annotations
 """Le somente o campo Última atualização do cartão público do SINE-MG.
 
-A leitura é limitada ao visual de cartão já identificado (índice 11) e ao
-agregado Min(Ultima atualização.Última atualização). Nunca percorre nem emite
-valores de outros visuais/campos. Se o cartão não tiver cache incorporado,
-usa uma única consulta querydata para o mesmo campo, limitada a uma linha.
+O cartão é localizado pela assinatura exata do visual (card + entidade + campo
++ agregação Min), nunca por posição. Somente o cache desse cartão pode ser lido.
+Se não houver exatamente um cartão correspondente com valor, faz uma única
+consulta querydata para o mesmo campo, limitada a uma linha.
 """
 
 import argparse
 import asyncio
 import base64
-import gzip
 import json
 import os
 import sys
 import zlib
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
@@ -31,8 +30,9 @@ ENTITY = "Ultima atualização"
 PROPERTY = "Última atualização"
 AGGREGATION_FUNCTION_MIN = 3
 QUERY_NAME = f"Min({ENTITY}.{PROPERTY})"
-TARGET_VISUAL_INDEX = 11
 MAX_BYTES = 1_048_576
+MAX_PAGES_TO_INSPECT = 20
+MAX_VISUALS_TO_INSPECT = 500
 
 
 def validate_target(raw: object) -> dict[str, Any]:
@@ -125,53 +125,21 @@ def decode_json_string(value: Any) -> Any:
     return value
 
 
-def walk(value: Any, maximum: int = 500) -> Iterator[Any]:
-    stack = [value]
-    seen = 0
-    while stack and seen < maximum:
-        node = decode_json_string(stack.pop())
-        seen += 1
-        yield node
-        if isinstance(node, dict):
-            stack.extend(reversed(list(node.values())))
-        elif isinstance(node, list):
-            stack.extend(reversed(node))
-
-
-def get_target_visual(payload: Any) -> Any | None:
-    """Localiza só o item 11 do conjunto de visuais do relatório.
-
-    Não percorre nem serializa os demais visuais: usa somente o tamanho das
-    listas e o objeto na posição previamente confirmada.
-    """
-    if not isinstance(payload, dict):
-        return None
-    exploration = decode_json_string(payload.get("exploration"))
-    if not isinstance(exploration, dict):
-        return None
-    content = decode_json_string(exploration.get("explorationContent"))
-    if not isinstance(content, dict):
-        return None
-    document = decode_json_string(content.get("explorationDocument"))
-    if not isinstance(document, dict):
-        return None
-    pages = decode_json_string(document.get("pages"))
-    if not isinstance(pages, list):
-        return None
-    remaining = TARGET_VISUAL_INDEX
-    seen_lists: set[int] = set()
-    for page in pages[:20]:
-        page = decode_json_string(page)
-        if not isinstance(page, dict):
-            continue
-        visuals = decode_json_string(page.get("visualContainers"))
-        if not isinstance(visuals, list) or id(visuals) in seen_lists:
-            continue
-        seen_lists.add(id(visuals))
-        if remaining < len(visuals):
-            return visuals[remaining]
-        remaining -= len(visuals)
-    return None
+def _is_exact_min_column(field: Any) -> bool:
+    """Confere a árvore completa de Min(entidade.campo), sem busca aproximada."""
+    field = decode_json_string(field)
+    if not isinstance(field, dict):
+        return False
+    aggregation = decode_json_string(field.get("Aggregation"))
+    if not isinstance(aggregation, dict) or aggregation.get("Function") != AGGREGATION_FUNCTION_MIN:
+        return False
+    expression = decode_json_string(aggregation.get("Expression"))
+    column = decode_json_string(expression.get("Column")) if isinstance(expression, dict) else None
+    if not isinstance(column, dict) or column.get("Property") != PROPERTY:
+        return False
+    column_expression = decode_json_string(column.get("Expression"))
+    source_ref = decode_json_string(column_expression.get("SourceRef")) if isinstance(column_expression, dict) else None
+    return isinstance(source_ref, dict) and source_ref.get("Entity") == ENTITY
 
 
 def _visual_parts(container: Any) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -185,35 +153,59 @@ def _visual_parts(container: Any) -> tuple[dict[str, Any], dict[str, Any]]:
     return (visual if isinstance(visual, dict) else {}), content
 
 
-def _find_property(value: Any) -> str | None:
-    for node in walk(value, maximum=300):
-        if isinstance(node, dict) and isinstance(node.get("Property"), str):
-            return node["Property"]
-    return None
-
-
 def is_exact_update_card(container: Any) -> bool:
     visual, _ = _visual_parts(container)
     if visual.get("visualType") != "card":
         return False
     query = decode_json_string(visual.get("query"))
-    if not isinstance(query, dict):
-        return False
-    state = decode_json_string(query.get("queryState"))
+    state = decode_json_string(query.get("queryState")) if isinstance(query, dict) else None
     if not isinstance(state, dict):
         return False
-    matches = 0
-    for role_data in state.values():
-        role_data = decode_json_string(role_data)
+    exact_projection_count = 0
+    for role_data_raw in state.values():
+        role_data = decode_json_string(role_data_raw)
         projections = role_data.get("projections") if isinstance(role_data, dict) else None
         if not isinstance(projections, list):
             continue
-        for projection in projections[:3]:
+        for projection_raw in projections[:10]:
+            projection = decode_json_string(projection_raw)
             if not isinstance(projection, dict):
                 continue
-            if projection.get("queryRef") == QUERY_NAME and _find_property(projection.get("field", projection)) == PROPERTY:
-                matches += 1
-    return matches == 1
+            if projection.get("queryRef") == QUERY_NAME and _is_exact_min_column(projection.get("field")):
+                exact_projection_count += 1
+    return exact_projection_count == 1
+
+
+def find_target_visual(metadata: Any) -> tuple[dict[str, Any] | None, int, bool, int]:
+    """Retorna visual somente quando há exatamente um match, limitado a metadados."""
+    if not isinstance(metadata, dict):
+        return None, 0, False, 0
+    exploration = decode_json_string(metadata.get("exploration"))
+    content = decode_json_string(exploration.get("explorationContent")) if isinstance(exploration, dict) else None
+    document = decode_json_string(content.get("explorationDocument")) if isinstance(content, dict) else None
+    pages = decode_json_string(document.get("pages")) if isinstance(document, dict) else None
+    if not isinstance(pages, list):
+        return None, 0, False, 0
+
+    matches: list[dict[str, Any]] = []
+    inspected = 0
+    seen_lists: set[int] = set()
+    for page_raw in pages[:MAX_PAGES_TO_INSPECT]:
+        page = decode_json_string(page_raw)
+        visuals = decode_json_string(page.get("visualContainers")) if isinstance(page, dict) else None
+        if not isinstance(visuals, list) or id(visuals) in seen_lists:
+            continue
+        seen_lists.add(id(visuals))
+        for visual_raw in visuals:
+            inspected += 1
+            if inspected > MAX_VISUALS_TO_INSPECT:
+                return None, len(matches), True, inspected
+            visual_container = decode_json_string(visual_raw)
+            if is_exact_update_card(visual_container):
+                matches.append(visual_container)
+                if len(matches) > 1:
+                    return None, len(matches), False, inspected
+    return (matches[0] if len(matches) == 1 else None), len(matches), False, inspected
 
 
 def decode_visual_cache(encoded: str, limit: int) -> dict[str, Any]:
@@ -230,8 +222,7 @@ def decode_visual_cache(encoded: str, limit: int) -> dict[str, Any]:
         raw = decompressor.decompress(packed, limit + 1)
         if len(raw) > limit or decompressor.unconsumed_tail:
             raise ValueError("Cache visual descompactado excedeu o limite seguro.")
-        remaining = limit + 1 - len(raw)
-        raw += decompressor.flush(remaining)
+        raw += decompressor.flush(limit + 1 - len(raw))
         if len(raw) > limit:
             raise ValueError("Cache visual descompactado excedeu o limite seguro.")
     else:
@@ -265,7 +256,7 @@ def _inconclusive(reason: str, shape: dict[str, Any] | None = None) -> dict[str,
 
 
 def inspect_single_value(payload: dict[str, Any]) -> dict[str, Any]:
-    """Descompacta somente a coluna Min solicitada; cabeçalho S não é uma linha."""
+    """Interpreta somente a coluna Min autorizada e aceita no máximo uma linha."""
     shape: dict[str, Any] = {"result_count": 1}
     data = _unwrap_data(payload)
     shape["data_block_present"] = isinstance(data, dict)
@@ -324,9 +315,8 @@ def inspect_single_value(payload: dict[str, Any]) -> dict[str, Any]:
             shape["schema_column_count"] = 1
             shape["schema_type_code"] = schema.get("T")
             schema_name = schema.get("N")
-            if isinstance(select_value, str) and schema_name != select_value and schema_name != QUERY_NAME:
+            if isinstance(select_value, str) and schema_name not in (select_value, QUERY_NAME):
                 return _inconclusive("esquema_nao_corresponde_ao_agregado_solicitado", shape)
-
         if schema is None:
             return _inconclusive("linha_de_valor_sem_cabecalho_de_coluna", shape)
 
@@ -341,8 +331,6 @@ def inspect_single_value(payload: dict[str, Any]) -> dict[str, Any]:
             return _inconclusive("mascaras_de_compactacao_invalidas", shape)
         if (copy_mask & 1) and (null_mask & 1):
             return _inconclusive("mascaras_copy_e_null_em_conflito", shape)
-
-        # Um item apenas com S descreve a coluna. Ele não é um resultado.
         if "C" not in row and copy_mask == 0 and null_mask == 0:
             continue
         if copy_mask & 1:
@@ -358,7 +346,7 @@ def inspect_single_value(payload: dict[str, Any]) -> dict[str, Any]:
         else:
             return _inconclusive("quantidade_de_celulas_diferente_de_uma", shape)
 
-        dict_name = schema.get("DN") if isinstance(schema, dict) else None
+        dict_name = schema.get("DN")
         dictionary = value_dicts.get(dict_name) if isinstance(dict_name, str) else None
         if isinstance(dictionary, list) and isinstance(value, int) and not isinstance(value, bool):
             if not 0 <= value < len(dictionary):
@@ -397,22 +385,25 @@ def inspect_single_value(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def inspect_visual_cache(metadata: dict[str, Any], limit: int) -> tuple[dict[str, Any] | None, dict[str, Any]]:
-    """Toca somente no cartão já identificado como visual 11 do campo de data."""
+    """Lê o cache apenas após confirmar assinatura única do cartão de atualização."""
     info: dict[str, Any] = {
-        "visual_index_checked": TARGET_VISUAL_INDEX,
+        "visuals_inspected_for_signature": 0,
+        "matching_visual_count": 0,
         "visual_cache_present": False,
         "target_visual_confirmed": False,
         "visual_cache_used": False,
     }
-    container = get_target_visual(metadata)
-    if container is None:
-        info["visual_cache_status"] = "visual_alvo_nao_encontrado"
+    container, match_count, overflow, inspected_count = find_target_visual(metadata)
+    info["visuals_inspected_for_signature"] = inspected_count
+    info["matching_visual_count"] = match_count
+    if overflow:
+        info["visual_cache_status"] = "limite_de_visuais_inspecionados"
         return None, info
-    if not is_exact_update_card(container):
-        info["visual_cache_status"] = "visual_alvo_nao_confirmado"
+    if container is None:
+        info["visual_cache_status"] = "visual_alvo_ambiguo" if match_count > 1 else "visual_alvo_nao_encontrado"
         return None, info
     info["target_visual_confirmed"] = True
-    encoded = container.get("dataBinaryBase64Encoded") if isinstance(container, dict) else None
+    encoded = container.get("dataBinaryBase64Encoded")
     if not isinstance(encoded, str):
         info["visual_cache_status"] = "cartao_sem_cache_incorporado"
         return None, info
@@ -428,7 +419,7 @@ async def run(target: dict[str, Any]) -> dict[str, Any]:
     target = validate_target(target)
     limit = min(target["max_response_bytes"], MAX_BYTES)
     headers = {
-        "User-Agent": "SINE-MG-Public-Date-ReadOnly-Diagnostic/1.3",
+        "User-Agent": "SINE-MG-Public-Date-ReadOnly-Diagnostic/1.4",
         "Accept": "application/json",
         "Content-Type": "application/json;charset=UTF-8",
         "X-PowerBI-ResourceKey": target["resource_key"],
@@ -466,7 +457,8 @@ async def run(target: dict[str, Any]) -> dict[str, Any]:
                 raise ValueError("ID do conjunto de dados ausente.")
             report_id = MODELS_PATH.split("/")[3]
             payload = build_payload(model_id, dataset_id, report_id)
-            query = payload["queries"][0]["Query"]["Commands"][0]["SemanticQueryDataShapeCommand"]["Query"]
+            command = payload["queries"][0]["Query"]["Commands"][0]["SemanticQueryDataShapeCommand"]
+            query = command["Query"]
             select = query["Select"][0]
             expected_column = {
                 "Expression": {"SourceRef": {"Source": "u"}},
@@ -481,7 +473,7 @@ async def run(target: dict[str, Any]) -> dict[str, Any]:
                 or len(query["Select"]) != 1
                 or select.get("Aggregation") != expected_aggregation
                 or select.get("Name") != QUERY_NAME
-                or payload["queries"][0]["Query"]["Commands"][0]["SemanticQueryDataShapeCommand"]["Binding"]["DataReduction"]["Primary"]["Window"]["Count"] != 1
+                or command["Binding"]["DataReduction"]["Primary"]["Window"]["Count"] != 1
             ):
                 raise ValueError("Consulta excedeu o escopo agregado Min autorizado.")
             query_url = f"https://{HOST}{QUERYDATA_PATH}?synchronous=true"
