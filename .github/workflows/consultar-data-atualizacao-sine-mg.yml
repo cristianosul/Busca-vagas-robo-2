@@ -1,10 +1,10 @@
-name: Consultar somente data da última atualização SINE-MG
+name: Diagnosticar somente campo de atualização SINE-MG
 on:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  read-only-date:
+  read-only-date-diagnostic:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
@@ -25,7 +25,7 @@ jobs:
           test -z "$DATABASE_URL"
           test -z "$NEON_DATABASE_URL"
           test "$PUBLISHING_ENABLED" = "false"
-      - name: Testes da consulta restrita
+      - name: Testes do diagnóstico restrito
         run: python -m pytest tests/test_consultar_data_atualizacao_sine_mg.py -q
-      - name: Consultar apenas o valor da data de atualização
+      - name: Consultar uma linha e inspecionar somente a estrutura do campo de data
         run: python scripts/consultar_data_atualizacao_sine_mg.py --target sine_mg_public_powerbi
