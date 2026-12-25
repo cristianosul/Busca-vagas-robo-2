@@ -1,36 +1,73 @@
 import importlib.util
 from pathlib import Path
+
 ROOT = Path(__file__).resolve().parents[1]
-SPEC = importlib.util.spec_from_file_location("sine_date", ROOT / "scripts" / "consultar_data_atualizacao_sine_mg.py")
+SPEC = importlib.util.spec_from_file_location(
+    "sine_date", ROOT / "scripts" / "consultar_data_atualizacao_sine_mg.py"
+)
 M = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(M)
 
-def test_query_is_single_field_and_one_row():
-    payload = M.build_payload("model", "dataset", "report")
-    cmd = payload["queries"][0]["Query"]["Commands"][0]["SemanticQueryDataShapeCommand"]
-    assert cmd["Query"]["From"] == [{"Name": "u", "Entity": M.ENTITY, "Type": 0}]
-    assert len(cmd["Query"]["Select"]) == 1
-    assert cmd["Query"]["Select"][0]["Name"] == M.PROPERTY
-    assert cmd["Binding"]["DataReduction"]["Primary"]["Window"]["Count"] == 1
 
-def test_extracts_only_date_scalar():
-    payload = {"results": [{"result": {"data": {
+def response(dm0, value_dicts=None):
+    dataset = {"PH": [{"DM0": dm0}]}
+    if value_dicts is not None:
+        dataset["ValueDicts"] = value_dicts
+    return {"results": [{"result": {"data": {
         "descriptor": {"Select": [{"Name": M.PROPERTY, "Value": "v"}]},
-        "dsr": {"DS": [{"PH": [{"DM0": [{"S": [{"N": "v"}], "C": ["24 de dezembro de 2026"]}]}]}]}
+        "dsr": {"DS": [dataset]},
     }}}]}
-    assert M.extract_single_value(payload) == "24 de dezembro de 2026"
+
+
+def test_query_is_one_field_and_one_row():
+    payload = M.build_payload("model", "dataset", "report")
+    command = payload["queries"][0]["Query"]["Commands"][0]["SemanticQueryDataShapeCommand"]
+    assert command["Query"]["From"] == [{"Name": "u", "Entity": M.ENTITY, "Type": 0}]
+    assert len(command["Query"]["Select"]) == 1
+    assert command["Query"]["Select"][0]["Name"] == M.PROPERTY
+    assert command["Binding"]["DataReduction"]["Primary"]["Window"]["Count"] == 1
+
+
+def test_identifies_no_rows():
+    result = M.inspect_single_value(response([]))
+    assert result["response_state"] == "nenhuma_linha"
+    assert result["response_structure"]["dm0_record_count"] == 0
+
+
+def test_identifies_explicit_null_mask():
+    row = {"S": [{"N": "v"}], "Ø": 1}
+    result = M.inspect_single_value(response([row]))
+    assert result["response_state"] == "uma_linha_com_valor_em_branco"
+    assert result["response_structure"]["null_mask_marks_field"] is True
+
+
+def test_identifies_omitted_cell_in_compact_row():
+    row = {"S": [{"N": "v"}]}
+    result = M.inspect_single_value(response([row]))
+    assert result["response_state"] == "uma_linha_com_celula_omitida"
+    assert result["last_update_value"] is None
+
+
+def test_extracts_only_requested_scalar():
+    row = {"S": [{"N": "v"}], "C": ["24 de dezembro de 2026"]}
+    result = M.inspect_single_value(response([row]))
+    assert result["response_state"] == "valor_encontrado"
+    assert result["last_update_value"] == "24 de dezembro de 2026"
+
+
+def test_resolves_only_selected_field_dictionary():
+    row = {"S": [{"N": "v", "DN": "D0"}], "C": [0]}
+    result = M.inspect_single_value(response([row], {"D0": ["25 de dezembro de 2026"]}))
+    assert result["last_update_value"] == "25 de dezembro de 2026"
+
 
 def test_rejects_unrequested_field():
-    payload = {"results": [{"result": {"data": {
-        "descriptor": {"Select": [{"Name": "Ocupação", "Value": "v"}]},
-        "dsr": {"DS": [{"PH": [{"DM0": [{"S": [{"N": "v"}], "C": ["Operador"]}]}]}]}
-    }}}]}
-    try:
-        M.extract_single_value(payload)
-    except ValueError as exc:
-        assert "não autorizada" in str(exc)
-    else:
-        raise AssertionError("Campo não autorizado foi aceito")
+    payload = response([{ "S": [{"N": "v"}], "C": ["Operador"] }])
+    payload["results"][0]["result"]["data"]["descriptor"]["Select"][0]["Name"] = "Ocupação"
+    result = M.inspect_single_value(payload)
+    assert result["response_state"] == "estrutura_inesperada"
+    assert result["last_update_value"] is None
+
 
 def test_exact_url_allowlist():
     assert M.allowed_url("https://" + M.HOST + M.MODELS_PATH + "?preferReadOnlySession=true", "GET")
