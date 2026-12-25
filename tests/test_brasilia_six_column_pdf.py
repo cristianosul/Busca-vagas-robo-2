@@ -1,10 +1,20 @@
+from datetime import date
 from types import SimpleNamespace
 import sys
 
 from app import official_list_worker as worker
 
 
+class _FrozenDate(date):
+    @classmethod
+    def today(cls):
+        # A fixture publica o documento em 10/12/2026; manter a referência
+        # fixa torna o teste independente do dia em que o CI for executado.
+        return cls(2026, 12, 10)
+
+
 def test_brasilia_six_column_table_is_read_as_brasilia_workplace(monkeypatch):
+    monkeypatch.setattr(worker, "date", _FrozenDate)
     table = [
         ["VAGA", "CIDADE", "QUANTIDADE", "SALÁRIO", "EXPERIÊNCIA COMPROVADA", "ESCOLARIDADE"],
         ["AÇOUGUEIRO", "CEILÂNDIA NORTE", "10", "R$ 2.590,00 + BENEFÍCIOS", "SIM", "NÃO EXIGIDA"],

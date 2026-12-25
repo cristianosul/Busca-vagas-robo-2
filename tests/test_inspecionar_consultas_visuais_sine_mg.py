@@ -44,10 +44,10 @@ def test_extracts_query_references_without_filter_literals_or_rows():
                     ),
                     "query": (
                         '{"Commands":[{"SemanticQueryDataShapeCommand":{"Query":'
-                        '{"From":[{"Name":"v","Entity":"vagas drive","Type":0}],'
+                        '{"From":[{"Name":"v","Entity":"vagas drive","Type":0}], '
                         '"Select":[{"Column":{"Expression":{"SourceRef":{"Source":"v"}},'
                         '"Property":"municipio"},"Name":"vagas drive.municipio",'
-                        '"NativeReferenceName":"Município"}],'
+                        '"NativeReferenceName":"Município"}], '
                         '"Where":[{"Condition":{"Comparison":{"Right":'
                         '{"Literal":{"Value":"\\\\u0027Amostra privada\\\\u0027"}}}}}]'
                         '}}}]}'
@@ -62,8 +62,12 @@ def test_extracts_query_references_without_filter_literals_or_rows():
     assert "table" in visual["visual_type"]
     assert visual["query_definition_count"] == 1
     definition = visual["query_definitions"][0]
-    assert definition["sources"] == [{"alias": "v", "entity": "vagas drive"}]
-    assert definition["selected_fields"][0]["field"] == "municipio"
+
+    # O inspetor organiza consultas antigas dentro de legacy_query_shapes.
+    # Validamos apenas identificadores de fonte/campo, nunca filtros ou linhas.
+    legacy_shape = definition["legacy_query_shapes"][0]
+    assert legacy_shape["sources"] == [{"alias": "v", "entity": "vagas drive"}]
+    assert legacy_shape["selected_fields"][0]["field"] == "municipio"
     assert "Amostra privada" not in str(result)
     assert "must-not-appear" not in str(result)
     assert result["metadata_only"] is True

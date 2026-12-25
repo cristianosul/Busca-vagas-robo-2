@@ -1,7 +1,16 @@
+from datetime import date
 from types import SimpleNamespace
 import sys
 
 from app import official_list_worker as worker
+
+
+class _FrozenDate(date):
+    @classmethod
+    def today(cls):
+        # A fixture publica o documento em 10/12/2026; manter a referência
+        # fixa torna o teste independente do dia em que o CI for executado.
+        return cls(2026, 12, 10)
 
 
 PDF_TEXT_WITH_MERGED_ROWS = """Vagas atualizadas em 10/12/2026, às 16h26
@@ -15,6 +24,8 @@ INSTALADOR DE SISTEMAS ELETROELETRÔNICOS DE SEGURANÇA RIACHO FUNDO II 1 R$ 2.3
 
 
 def test_brasilia_parser_uses_text_when_pdf_table_extraction_is_empty(monkeypatch):
+    monkeypatch.setattr(worker, "date", _FrozenDate)
+
     class FakePdfPage:
         def extract_tables(self):
             return []
