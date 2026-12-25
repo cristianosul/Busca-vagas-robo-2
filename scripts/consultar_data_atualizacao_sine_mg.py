@@ -1,5 +1,6 @@
 from __future__ import annotations
-"""Diagnóstico mínimo e somente leitura do campo público Última atualização do SINE-MG."""
+"""Le somente o resultado Min do cartão público de atualização do SINE-MG."""
+
 import argparse
 import asyncio
 import json
@@ -19,6 +20,10 @@ MODELS_PATH = "/public/reports/87c59407-9ce3-46a1-b354-11284dbb3dab/modelsAndExp
 QUERYDATA_PATH = "/public/reports/querydata"
 ENTITY = "Ultima atualização"
 PROPERTY = "Última atualização"
+# Reproduz o cartão: Min(Ultima atualização.Última atualização).
+# No SemanticQueryDataShapeCommand, Function=3 representa Min para Aggregation.
+AGGREGATION_FUNCTION_MIN = 3
+QUERY_NAME = f"Min({ENTITY}.{PROPERTY})"
 MAX_BYTES = 1_048_576
 
 
@@ -54,15 +59,19 @@ def allowed_url(url: str, method: str) -> bool:
 
 
 def build_payload(model_id: str | int, dataset_id: str, report_id: str) -> dict[str, Any]:
+    column = {
+        "Expression": {"SourceRef": {"Source": "u"}},
+        "Property": PROPERTY,
+    }
     query = {
         "Version": 2,
         "From": [{"Name": "u", "Entity": ENTITY, "Type": 0}],
         "Select": [{
-            "Column": {
-                "Expression": {"SourceRef": {"Source": "u"}},
-                "Property": PROPERTY,
+            "Aggregation": {
+                "Expression": {"Column": column},
+                "Function": AGGREGATION_FUNCTION_MIN,
             },
-            "Name": PROPERTY,
+            "Name": QUERY_NAME,
         }],
     }
     command = {
@@ -113,7 +122,7 @@ def _inconclusive(reason: str, shape: dict[str, Any] | None = None) -> dict[str,
 
 
 def inspect_single_value(payload: dict[str, Any]) -> dict[str, Any]:
-    """Inspeciona somente a célula da única coluna autorizada; nunca imprime linhas brutas."""
+    """Inspeciona só a célula do agregado Min autorizado; nunca imprime linhas brutas."""
     shape: dict[str, Any] = {"result_count": 0}
     results = payload.get("results") if isinstance(payload, dict) else None
     if not isinstance(results, list):
@@ -134,9 +143,9 @@ def inspect_single_value(payload: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(selects, list) or len(selects) != 1 or not isinstance(selects[0], dict):
         return _inconclusive("descritor_nao_contem_uma_coluna", shape)
     selected_name = selects[0].get("Name") or selects[0].get("Value")
-    shape["requested_field_confirmed"] = selected_name == PROPERTY
-    if selected_name != PROPERTY:
-        return _inconclusive("coluna_retornada_nao_corresponde_ao_campo_autorizado", shape)
+    shape["requested_aggregate_confirmed"] = selected_name == QUERY_NAME
+    if selected_name != QUERY_NAME:
+        return _inconclusive("agregado_retornado_nao_corresponde_ao_Min_autorizado", shape)
 
     dsr = data.get("dsr")
     datasets = dsr.get("DS") if isinstance(dsr, dict) else None
@@ -158,10 +167,12 @@ def inspect_single_value(payload: dict[str, Any]) -> dict[str, Any]:
     if not rows:
         return {
             "response_state": "nenhuma_linha",
-            "diagnostic_reason": "A consulta retornou zero registros para a entidade/campo solicitados.",
+            "diagnostic_reason": "O agregado Min retornou zero registros para a entidade/campo solicitados.",
             "last_update_value": None,
             "response_structure": shape,
         }
+    if len(rows) != 1:
+        return _inconclusive("agregado_retornou_mais_de_uma_linha", shape)
 
     row = rows[0]
     if not isinstance(row, dict):
@@ -179,13 +190,13 @@ def inspect_single_value(payload: dict[str, Any]) -> dict[str, Any]:
     shape["copy_mask_marks_field"] = bool(copy_mask & 1)
     shape["null_mask_marks_field"] = bool(null_mask & 1)
     if copy_mask & 1:
-        return _inconclusive("valor_herdado_de_registro_anterior_nao_esperado_em_janela_de_uma_linha", shape)
+        return _inconclusive("valor_herdado_nao_esperado_em_agregado_de_uma_linha", shape)
     if null_mask & 1:
         shape["first_record_has_cells"] = "C" in row
         shape["first_record_cell_count"] = len(row["C"]) if isinstance(row.get("C"), list) else 0
         return {
             "response_state": "uma_linha_com_valor_em_branco",
-            "diagnostic_reason": "A máscara do Power BI marca a única célula solicitada como nula.",
+            "diagnostic_reason": "A máscara do Power BI marca a única célula agregada como nula.",
             "last_update_value": None,
             "response_structure": shape,
         }
@@ -193,11 +204,10 @@ def inspect_single_value(payload: dict[str, Any]) -> dict[str, Any]:
     cells = row.get("C")
     shape["first_record_has_cells"] = isinstance(cells, list)
     shape["first_record_cell_count"] = len(cells) if isinstance(cells, list) else 0
-    # O formato compacto do Power BI pode omitir células nulas finais.
     if cells is None or cells == []:
         return {
             "response_state": "uma_linha_com_celula_omitida",
-            "diagnostic_reason": "Existe um registro para a coluna solicitada, mas a célula foi omitida na resposta compactada; isso é compatível com valor em branco.",
+            "diagnostic_reason": "O agregado Min retornou um registro, mas a célula foi omitida na resposta compactada.",
             "last_update_value": None,
             "response_structure": shape,
         }
@@ -216,14 +226,14 @@ def inspect_single_value(payload: dict[str, Any]) -> dict[str, Any]:
     if value is None:
         return {
             "response_state": "uma_linha_com_valor_em_branco",
-            "diagnostic_reason": "A única célula solicitada veio explicitamente nula.",
+            "diagnostic_reason": "A única célula agregada veio explicitamente nula.",
             "last_update_value": None,
             "response_structure": shape,
         }
     if isinstance(value, (str, int, float)) and not isinstance(value, bool):
         return {
             "response_state": "valor_encontrado",
-            "diagnostic_reason": "A consulta retornou um valor escalar para o campo solicitado.",
+            "diagnostic_reason": "O agregado Min retornou um valor escalar para o campo do cartão.",
             "last_update_value": value,
             "response_structure": shape,
         }
@@ -234,14 +244,13 @@ async def run(target: dict[str, Any]) -> dict[str, Any]:
     target = validate_target(target)
     limit = min(target["max_response_bytes"], MAX_BYTES)
     headers = {
-        "User-Agent": "SINE-MG-Public-Date-ReadOnly-Diagnostic/1.1",
+        "User-Agent": "SINE-MG-Public-Date-ReadOnly-Diagnostic/1.2",
         "Accept": "application/json",
         "Content-Type": "application/json;charset=UTF-8",
         "X-PowerBI-ResourceKey": target["resource_key"],
         "Origin": "https://app.powerbi.com",
         "Referer": "https://app.powerbi.com/",
     }
-
     async with httpx.AsyncClient(
         timeout=httpx.Timeout(30, connect=15),
         follow_redirects=False,
@@ -269,12 +278,22 @@ async def run(target: dict[str, Any]) -> dict[str, Any]:
         report_id = MODELS_PATH.split("/")[3]
         payload = build_payload(model_id, dataset_id, report_id)
         query = payload["queries"][0]["Query"]["Commands"][0]["SemanticQueryDataShapeCommand"]["Query"]
+        select = query["Select"][0] if len(query["Select"]) == 1 else {}
+        expected_column = {
+            "Expression": {"SourceRef": {"Source": "u"}},
+            "Property": PROPERTY,
+        }
+        expected_aggregation = {
+            "Expression": {"Column": expected_column},
+            "Function": AGGREGATION_FUNCTION_MIN,
+        }
         if (
             query["From"] != [{"Name": "u", "Entity": ENTITY, "Type": 0}]
             or len(query["Select"]) != 1
-            or query["Select"][0]["Name"] != PROPERTY
+            or select.get("Aggregation") != expected_aggregation
+            or select.get("Name") != QUERY_NAME
         ):
-            raise ValueError("Consulta excedeu o escopo autorizado.")
+            raise ValueError("Consulta excedeu o escopo agregado Min autorizado.")
 
         query_url = f"https://{HOST}{QUERYDATA_PATH}?synchronous=true"
         async with client.stream("POST", query_url, json=payload) as response:
@@ -289,6 +308,8 @@ async def run(target: dict[str, Any]) -> dict[str, Any]:
         "status": "success" if diagnosis["response_state"] != "estrutura_inesperada" else "inconclusive",
         "entity_queried": ENTITY,
         "field_queried": PROPERTY,
+        "aggregation_used": "Min",
+        "query_name": QUERY_NAME,
         "maximum_rows_requested": 1,
         **diagnosis,
         "requests": {"GET modelsAndExploration": 1, "POST querydata": 1},
