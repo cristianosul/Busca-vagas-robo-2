@@ -1,0 +1,87 @@
+name: Auditoria read-only do cadastro SINE (Robô 2)
+
+on:
+  workflow_dispatch:
+    inputs:
+      scan_limit:
+        description: "Quantidade máxima de descobertas recentes a examinar"
+        required: true
+        default: "10000"
+        type: string
+      max_output:
+        description: "Quantidade máxima de URLs exibidas no relatório"
+        required: true
+        default: "100"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: robo2-auditoria-registro-sine-readonly
+  cancel-in-progress: false
+
+jobs:
+  audit-sine-registry:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      DATABASE_URL: ${{ secrets.DATABASE_URL_D5 }}
+      PUBLISHING_ENABLED: "false"
+      PYTHONUNBUFFERED: "1"
+
+    steps:
+      - name: Baixar repositório
+        uses: actions/checkout@v7
+
+      - name: Preparar Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Instalar dependências
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Validar D5 e travas de segurança
+        run: |
+          set -euo pipefail
+          if [ -z "$DATABASE_URL" ]; then
+            echo "::error::O segredo DATABASE_URL_D5 não está configurado."
+            exit 1
+          fi
+          if [ "$PUBLISHING_ENABLED" != "false" ]; then
+            echo "::error::A publicação precisa permanecer desativada."
+            exit 1
+          fi
+          python - <<'PY'
+          import os
+          from urllib.parse import urlparse
+          host = urlparse(os.environ["DATABASE_URL"]).hostname
+          allowed = {
+              "ep-silent-haze-bet40v1t.c-9.us-east-2.aws.neon.tech",
+              "ep-silent-haze-bet40v1t-pooler.c-9.us-east-2.aws.neon.tech",
+          }
+          if host not in allowed:
+              raise SystemExit("DATABASE_URL não aponta para o endpoint conhecido do branch D5.")
+          print("Endpoint D5 confirmado; nenhum segredo foi exibido.")
+          PY
+          echo "Auditoria somente leitura; nenhum worker será executado."
+
+      - name: Conferir páginas oficiais SINE descobertas no D5 (SELECT somente)
+        env:
+          SCAN_LIMIT: ${{ inputs.scan_limit }}
+          MAX_OUTPUT: ${{ inputs.max_output }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os
+          for key, minimum, maximum in (("SCAN_LIMIT", 100, 50000), ("MAX_OUTPUT", 1, 500)):
+              raw = os.environ.get(key, "")
+              if not raw.isdigit() or not minimum <= int(raw) <= maximum:
+                  raise SystemExit(f"{key} fora do intervalo permitido ({minimum} a {maximum}).")
+          PY
+          python -m app.official_sine_registry_audit \
+            --scan-limit "$SCAN_LIMIT" \
+            --max-output "$MAX_OUTPUT"
