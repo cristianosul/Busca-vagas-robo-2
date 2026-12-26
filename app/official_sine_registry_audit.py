@@ -185,7 +185,7 @@ def audit_discoveries(scan_limit: int = DEFAULT_SCAN_LIMIT) -> dict:
             SELECT id, municipality_code, municipality_name, state, category,
                    query, normalized_url, result_json, last_seen_at
             FROM discovery_results
-            WHERE category NOT LIKE 'social:%'
+            WHERE SUBSTR(category, 1, 7) <> 'social:'
             ORDER BY last_seen_at DESC, id DESC
             LIMIT ?
             """,
