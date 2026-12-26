@@ -18,6 +18,13 @@ import sys
 from typing import Any
 from zoneinfo import ZoneInfo
 
+# Ao executar `python scripts/arquivo.py`, o Python coloca `scripts/` em
+# sys.path[0], mas não garante a raiz do repositório. Incluímos a raiz
+# explicitamente para permitir os imports dos módulos `app.*`.
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
 from app.job_page_fetcher import fetch_job_csv, fetch_job_page
 from app.official_sine_html_csv import (
     discover_setades_csv_resources,
@@ -106,7 +113,7 @@ def _sample_lines(records: list[Any], *, limit: int = 5) -> list[str]:
     lines = []
     for item in records[:limit]:
         city = str(getattr(item, "municipality_name", "Não identificado"))
-        title = re.sub(r"\s+", " ", str(getattr(item, "title", ""))).strip()[:100]
+        title = re.sub(r"\\s+", " ", str(getattr(item, "title", ""))).strip()[:100]
         quantity = int(getattr(item, "quantity", 0) or 0)
         published = getattr(item, "publication_date", None) or "sem data"
         status = str(getattr(item, "status", "unknown"))
@@ -139,7 +146,7 @@ def _fetch_sinebahia(today: date, stale_after_days: int) -> tuple[dict[str, Any]
 def _fetch_setades(today: date, stale_after_days: int, max_resources: int) -> tuple[dict[str, Any], list[Any]]:
     page = fetch_job_page(SETADES_URL)
     if not is_setades_es_source(page.final_url):
-        raise RuntimeError("SETADES redirecionou para URL fora do cadastro exato.")
+        raise RuntimeError("SETADES redirecionou para URL fora de cadastro exato.")
 
     municipalities = _load_es_municipalities()
     resources = discover_setades_csv_resources(page.html, page.final_url, municipalities)
@@ -175,7 +182,7 @@ def _fetch_setades(today: date, stale_after_days: int, max_resources: int) -> tu
                 "vacancy_quantity_sum": sum(item.quantity for item in parsed),
                 "final_url": fetched.final_url,
             })
-        except Exception as exc:  # registra cada recurso e tenta os demais recursos selecionados
+        except Exception as exc:
             errors.append(f"{municipality}: {type(exc).__name__}: {str(exc)[:220]}")
             resource_reports.append({"municipality": municipality, "error": errors[-1]})
 
