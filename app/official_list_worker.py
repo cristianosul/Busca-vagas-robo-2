@@ -27,6 +27,7 @@ from app.official_job_lists import (
     parse_official_vacancy_pdf,
 )
 from app.brasilia_pdf_text_fallback import parse_brasilia_six_column_text
+from app.official_sine_sources import verified_sine_source_id
 from app.repository import connect, execute, init_db, save_official_vacancy_listing
 
 logger = logging.getLogger("official_list_worker")
@@ -231,8 +232,12 @@ def _source_trust_metadata(
         official_source_host(source_url)
         and official_source_host(document_url)
     )
+    verified_source_id = verified_sine_source_id(source_url, document_url)
     origin_status = (
         "official_government_domain" if official_origin else "unverified"
+    )
+    sine_verification_status = (
+        "verified_official_sine_source" if verified_source_id else "not_in_verified_sine_registry"
     )
 
     reference = today or date.today()
@@ -254,12 +259,18 @@ def _source_trust_metadata(
 
     metadata = {
         "source_origin_status": origin_status,
+        "sine_source_verification_status": sine_verification_status,
+        "verified_sine_source_id": verified_source_id,
         "document_freshness_status": freshness_status,
         "availability_status": "not_confirmed",
     }
-    if official_origin:
+    if verified_source_id:
         warnings = [
-            "Origem governamental confirmada: página e PDF final usam HTTPS em domínio .gov.br; isso confirma a origem, não a disponibilidade da vaga."
+            f"Fonte oficial SINE verificada no cadastro institucional ({verified_source_id}); isso confirma a origem da lista, não a disponibilidade da vaga."
+        ]
+    elif official_origin:
+        warnings = [
+            "Domínio governamental HTTPS identificado, mas a página/documento não consta no cadastro de fontes oficiais SINE verificadas; manter confiança institucional não confirmada."
         ]
     else:
         warnings = [
