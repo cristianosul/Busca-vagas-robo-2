@@ -17,7 +17,7 @@ import os
 import re
 from urllib.parse import urljoin, urlsplit
 
-from app.job_page_fetcher import fetch_job_page, fetch_job_pdf
+from app.job_page_fetcher import fetch_job_csv, fetch_job_page, fetch_job_pdf
 from app.discovery_quality import UF_NAMES
 from app.national_discovery import load_brazilian_municipalities
 from app.official_job_lists import (
@@ -28,12 +28,20 @@ from app.official_job_lists import (
 )
 from app.brasilia_pdf_text_fallback import parse_brasilia_six_column_text
 from app.official_sine_sources import verified_sine_source_id
+from app.official_sine_html_csv import (
+    discover_setades_csv_resources,
+    is_setades_es_source,
+    is_sinebahia_source,
+    parse_setades_es_csv,
+    parse_sinebahia_html,
+)
 from app.repository import connect, execute, init_db, save_official_vacancy_listing
 
 logger = logging.getLogger("official_list_worker")
 
 DEFAULT_SOURCE_LIMIT = 5
 DEFAULT_MAX_DOCUMENTS_PER_SOURCE = 2
+MAX_SETADES_RESOURCES_PER_SOURCE = 12
 DEFAULT_STALE_AFTER_DAYS = 14
 MAX_DISCOVERY_SCAN = 2500
 
@@ -108,6 +116,12 @@ def _is_official_list_discovery(source: dict) -> bool:
     text = " ".join(str(result.get(key) or "") for key in ("title", "snippet"))
     folded = _fold(text)
     state = str(source.get("state") or "").upper()
+    # As duas páginas abaixo têm estrutura própria já verificada; a aceitação
+    # continua limitada à URL exata e à UF correspondente.
+    if is_sinebahia_source(url):
+        return state == "BA"
+    if is_setades_es_source(url):
+        return state == "ES"
     if state not in UF_NAMES:
         return False
     host = official_source_host(url) or ""
@@ -554,7 +568,27 @@ def run_worker(
             summary.errors.append(f"Descoberta {source.get('id')}: UF ausente ou inválida.")
             continue
         try:
-            documents = _source_documents(source, max_documents=max_documents_per_source)
+            if is_sinebahia_source(source_url):
+                documents = [(source_url, "sinebahia_html")]
+            elif is_setades_es_source(source_url):
+                page = fetch_job_page(source_url)
+                if not is_setades_es_source(page.final_url):
+                    raise ValueError("Página SETADES redirecionou para endereço não cadastrado.")
+                es_municipalities = sorted({
+                    item.name for item in load_brazilian_municipalities()
+                    if str(item.state).upper() == "ES"
+                })
+                resources = discover_setades_csv_resources(
+                    page.html, page.final_url, es_municipalities
+                )
+                documents = [
+                    (resource_url, f"setades_csv|{city}")
+                    for resource_url, city in resources[:MAX_SETADES_RESOURCES_PER_SOURCE]
+                ]
+                if not documents:
+                    raise ValueError("Nenhum CSV SETADES com município ES validado pelo catálogo IBGE foi encontrado.")
+            else:
+                documents = _source_documents(source, max_documents=max_documents_per_source)
             summary.documents_found += len(documents)
         except Exception as exc:
             summary.failed += 1
@@ -565,22 +599,38 @@ def run_worker(
 
         for document_url, _label in documents:
             try:
-                fetched = fetch_job_pdf(document_url)
                 source_name = (
                     source.get("result", {}).get("title")
                     if isinstance(source.get("result"), dict)
                     else None
                 ) or (urlsplit(source_url).hostname or "Fonte oficial")
-                listings = _parse_brasilia_six_column_pdf(
-                    fetched.content,
-                    source_url=source_url,
-                    document_url=fetched.final_url,
-                    state=state,
-                    source_name=source_name,
-                    stale_after_days=stale_after_days,
-                )
-                if not listings:
-                    listings = parse_official_vacancy_pdf(
+                if _label == "sinebahia_html":
+                    fetched = fetch_job_page(document_url)
+                    if not is_sinebahia_source(fetched.final_url):
+                        raise ValueError("Página SineBahia redirecionou para endereço não cadastrado.")
+                    listings = parse_sinebahia_html(
+                        fetched.html,
+                        source_url=fetched.final_url,
+                        today=date.today(),
+                        stale_after_days=stale_after_days,
+                    )
+                    document_final_url = fetched.final_url
+                elif _label.startswith("setades_csv|"):
+                    municipality_name = _label.split("|", 1)[1]
+                    fetched = fetch_job_csv(document_url)
+                    listings = parse_setades_es_csv(
+                        fetched.content,
+                        municipality_name=municipality_name,
+                        source_url=source_url,
+                        document_url=fetched.final_url,
+                        source_name=source_name,
+                        today=date.today(),
+                        stale_after_days=stale_after_days,
+                    )
+                    document_final_url = fetched.final_url
+                else:
+                    fetched = fetch_job_pdf(document_url)
+                    listings = _parse_brasilia_six_column_pdf(
                         fetched.content,
                         source_url=source_url,
                         document_url=fetched.final_url,
@@ -588,6 +638,16 @@ def run_worker(
                         source_name=source_name,
                         stale_after_days=stale_after_days,
                     )
+                    if not listings:
+                        listings = parse_official_vacancy_pdf(
+                            fetched.content,
+                            source_url=source_url,
+                            document_url=fetched.final_url,
+                            state=state,
+                            source_name=source_name,
+                            stale_after_days=stale_after_days,
+                        )
+                    document_final_url = fetched.final_url
                 summary.documents_processed += 1
                 for listing in listings:
                     inferred_location = _infer_workplace_municipality(listing, municipality_index)
@@ -608,7 +668,7 @@ def run_worker(
                     listing_payload = listing.to_dict()
                     trust_metadata, trust_warnings = _source_trust_metadata(
                         source_url,
-                        fetched.final_url,
+                        document_final_url,
                         listing.publication_date,
                         stale_after_days=stale_after_days,
                     )

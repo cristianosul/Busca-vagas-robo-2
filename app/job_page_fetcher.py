@@ -36,6 +36,7 @@ REQUEST_TIMEOUT_SECONDS = 10.0
 MAX_TOTAL_SECONDS = 30.0
 MAX_HTML_BYTES = 1_000_000
 MAX_PDF_BYTES = 8_000_000
+MAX_CSV_BYTES = 2_000_000
 MAX_SECURE_RESPONSE_BYTES = 15_000_000
 MAX_ROBOTS_BYTES = 256_000
 MAX_REDIRECTS = 5
@@ -59,6 +60,19 @@ class JobPageFetchError(RuntimeError):
 @dataclass(frozen=True)
 class FetchedJobPDF:
     """PDF público obtido com validação HTTPS, robots.txt e limites."""
+
+    requested_url: str
+    final_url: str
+    status_code: int
+    content_type: str
+    content: bytes
+    redirects: tuple[str, ...]
+    robots_checked: bool
+
+
+@dataclass(frozen=True)
+class FetchedJobCSV:
+    """CSV público obtido com HTTPS, DNS/IP validado, robots.txt e limite de bytes."""
 
     requested_url: str
     final_url: str
@@ -609,10 +623,128 @@ def fetch_job_pdf(
     raise JobPageFetchError("Não foi possível obter o PDF.", code="fetch_error")
 
 
+def fetch_job_csv(
+    url: str, *, max_bytes: int = MAX_CSV_BYTES
+) -> FetchedJobCSV:
+    """Obtém CSV público com os mesmos controles HTTPS, DNS, redirects e robots.
+
+    O redirecionamento precisa permanecer no mesmo hostname do recurso original.
+    O conteúdo não é executado nem interpretado nesta camada; apenas devolvido
+    após validação de tipo, limite de tamanho e rejeição de resposta HTML/PDF.
+    """
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or not 1 <= max_bytes <= MAX_SECURE_RESPONSE_BYTES:
+        raise JobPageFetchError("Limite de resposta inválido.", code="invalid_size_limit")
+    original = _check_url(url)
+    original_host = _canonical_hostname(original.hostname)
+    deadline = monotonic() + MAX_TOTAL_SECONDS
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "text/csv,application/csv,application/vnd.ms-excel,text/plain,application/octet-stream;q=0.8",
+        "Accept-Encoding": "gzip, deflate",
+        "Connection": "close",
+    }
+    redirects: list[str] = []
+    current_url = url
+
+    try:
+        with httpx.Client(
+            timeout=REQUEST_TIMEOUT_SECONDS,
+            follow_redirects=False,
+            headers=headers,
+            trust_env=False,
+            verify=True,
+        ) as client:
+            for redirect_number in range(MAX_REDIRECTS + 1):
+                _remaining_time(deadline)
+                parsed = _check_url(current_url)
+                if _canonical_hostname(parsed.hostname) != original_host:
+                    raise JobPageFetchError(
+                        "Redirecionamento do CSV para outro host foi bloqueado.",
+                        code="cross_host_redirect",
+                    )
+                allowed, crawl_interval = _robots_allows(client, current_url, deadline)
+                if not allowed:
+                    raise JobPageFetchError(
+                        "A regra de robots.txt não permite acessar este CSV.",
+                        code="robots_disallowed",
+                    )
+                status, response_headers, body, _ = _request_once(
+                    client,
+                    current_url,
+                    deadline,
+                    max_bytes=max_bytes,
+                    minimum_interval=crawl_interval,
+                )
+                if status in REDIRECT_STATUSES:
+                    if redirect_number >= MAX_REDIRECTS:
+                        raise JobPageFetchError(
+                            "Limite de redirecionamentos excedido.",
+                            code="too_many_redirects",
+                        )
+                    location = response_headers.get("location")
+                    if not location:
+                        raise JobPageFetchError(
+                            "Redirecionamento sem endereço de destino.",
+                            code="invalid_redirect",
+                        )
+                    next_url = urljoin(current_url, location)
+                    parsed_next = _check_url(next_url)
+                    if _canonical_hostname(parsed_next.hostname) != original_host:
+                        raise JobPageFetchError(
+                            "Redirecionamento do CSV para outro host foi bloqueado.",
+                            code="cross_host_redirect",
+                        )
+                    redirects.append(next_url)
+                    current_url = next_url
+                    continue
+                if status < 200 or status >= 300:
+                    raise JobPageFetchError(
+                        f"O CSV retornou HTTP {status}.",
+                        code=f"http_{status}" if status in (403, 429) else "http_status",
+                    )
+                content_type = response_headers.get("content-type", "").lower()
+                allowed_types = (
+                    "text/csv", "application/csv", "application/vnd.ms-excel",
+                    "text/plain", "application/octet-stream",
+                )
+                if content_type and not any(marker in content_type for marker in allowed_types):
+                    raise JobPageFetchError(
+                        "O endereço não retornou um tipo de conteúdo CSV permitido.",
+                        code="invalid_content_type",
+                    )
+                stripped = body.lstrip()
+                if not body or stripped.startswith(b"<") or body.startswith(b"%PDF-"):
+                    raise JobPageFetchError(
+                        "A resposta não parece ser um CSV válido.",
+                        code="invalid_csv",
+                    )
+                _remaining_time(deadline)
+                return FetchedJobCSV(
+                    requested_url=url,
+                    final_url=current_url,
+                    status_code=status,
+                    content_type=content_type or "text/csv",
+                    content=body,
+                    redirects=tuple(redirects),
+                    robots_checked=True,
+                )
+    except JobPageFetchError:
+        raise
+    except (httpx.HTTPError, TimeoutError) as exc:
+        raise JobPageFetchError(
+            "A leitura do CSV falhou ou excedeu o prazo.",
+            code="network_or_timeout",
+        ) from exc
+
+    raise JobPageFetchError("Não foi possível obter o CSV.", code="fetch_error")
+
+
 __all__ = [
     "FetchedJobPage",
+    "FetchedJobCSV",
     "FetchedJobPDF",
     "JobPageFetchError",
+    "fetch_job_csv",
     "fetch_job_page",
     "fetch_job_pdf",
 ]

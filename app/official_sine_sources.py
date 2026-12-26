@@ -52,6 +52,21 @@ VERIFIED_SINE_SOURCES = (
         ),
         "document_hosts": ("social.mg.gov.br", "www.social.mg.gov.br"),
     },
+    {
+        "source_id": "sinebahia_ba_vagas",
+        "source_hosts": (
+            ("ba.gov.br", "/trabalho/280/vagas-do-dia-sinebahia"),
+            ("www.ba.gov.br", "/trabalho/280/vagas-do-dia-sinebahia"),
+        ),
+        "document_hosts": ("ba.gov.br", "www.ba.gov.br"),
+        "document_paths": ("/trabalho/280/vagas-do-dia-sinebahia",),
+    },
+    {
+        "source_id": "setades_es_vagas",
+        "source_hosts": (("dados.es.gov.br", "/dataset/vagas-de-emprego"),),
+        "document_hosts": ("dados.es.gov.br",),
+        "document_paths": ("/dataset/c43d6653-634a-4e6e-bd66-c9ca3f6ee106/resource",),
+    },
 )
 
 
@@ -75,7 +90,7 @@ def verified_sine_source_id(source_url: str, document_url: str) -> str | None:
     if not source or not document:
         return None
     source_host, source_path = source
-    document_host, _document_path = document
+    document_host, document_path = document
     for entry in VERIFIED_SINE_SOURCES:
         source_matches = any(
             source_host == host
@@ -85,7 +100,20 @@ def verified_sine_source_id(source_url: str, document_url: str) -> str | None:
             )
             for host, prefix in entry["source_hosts"]
         )
-        if source_matches and document_host in entry["document_hosts"]:
+        allowed_document_paths = entry.get("document_paths")
+        document_path_matches = (
+            not allowed_document_paths
+            or any(
+                document_path.rstrip("/") == prefix.rstrip("/")
+                or document_path.rstrip("/").startswith(prefix.rstrip("/") + "/")
+                for prefix in allowed_document_paths
+            )
+        )
+        if (
+            source_matches
+            and document_host in entry["document_hosts"]
+            and document_path_matches
+        ):
             return entry["source_id"]
     return None
 
