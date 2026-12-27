@@ -1,0 +1,287 @@
+"""Auditoria detalhada e somente leitura dos registros HTML do SineBahia.
+
+Usa o leitor HTTPS e parser já existentes. Não importa worker/repository,
+não conecta a banco, não cria candidatas e não publica. Gera JSON/CSV locais
+para inspeção humana e um resumo Markdown no GitHub Actions.
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+from collections import Counter, defaultdict
+from datetime import date, datetime
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import unicodedata
+from typing import Any
+from zoneinfo import ZoneInfo
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS_DIR = REPO_ROOT / "scripts"
+for candidate in (str(REPO_ROOT), str(SCRIPTS_DIR)):
+    if candidate not in sys.path:
+        sys.path.insert(0, candidate)
+
+WRAPPER_PATH = SCRIPTS_DIR / "verificar_leitores_sine_sem_gravacao_com_retry_ckan.py"
+_spec = importlib.util.spec_from_file_location("sinebahia_existing_readonly_wrapper", WRAPPER_PATH)
+if _spec is None or _spec.loader is None:
+    raise RuntimeError("Não foi possível carregar o leitor SINE sem gravação existente.")
+_wrapper = importlib.util.module_from_spec(_spec)
+sys.modules[_spec.name] = _wrapper
+_spec.loader.exec_module(_wrapper)
+BASE = _wrapper.base
+
+ARTIFACT_FIELDS = (
+    "record_number", "municipality_name", "state", "title", "quantity", "status",
+    "publication_date", "source_published_date", "source_updated_date", "source_updated_at",
+    "service_date", "special_category", "salary", "education", "experience",
+    "section_municipality_name", "service_unit", "workplace", "workplace_evidence",
+    "source_row_occurrence", "duplicate_group", "duplicate_group_size", "audit_flags",
+    "warnings", "details", "source_url", "document_url",
+)
+
+
+def _fold(value: Any) -> str:
+    text = unicodedata.normalize("NFKD", str(value or "").casefold())
+    text = "".join(char for char in text if not unicodedata.combining(char))
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _iso_date(value: Any) -> date | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        return date.fromisoformat(value.strip()[:10])
+    except ValueError:
+        return None
+
+
+def _record_fingerprint(item: Any) -> tuple[str, ...]:
+    """Assinala conteúdo idêntico sem remover nem fundir nenhuma ocorrência."""
+    details = str(getattr(item, "details", "") or "")
+    details = re.sub(r"\n?Ocorrência repetida no documento: \d+/\d+", "", details)
+    return tuple(_fold(value) for value in (
+        getattr(item, "municipality_name", ""), getattr(item, "title", ""),
+        getattr(item, "quantity", ""), getattr(item, "publication_date", ""),
+        getattr(item, "service_date", ""), getattr(item, "salary", ""),
+        getattr(item, "education", ""), getattr(item, "experience", ""),
+        getattr(item, "special_category", ""), details,
+    ))
+
+
+def audit_records(records: list[Any], *, today: date) -> dict[str, Any]:
+    """Produz auditoria integral dos registros mantendo cada linha individual."""
+    if not isinstance(today, date):
+        raise ValueError("today precisa ser uma data.")
+    invalid_statuses = [str(getattr(row, "status", "")) for row in records
+                        if getattr(row, "status", None) not in {"review", "stale"}]
+    if invalid_statuses:
+        raise RuntimeError("Auditoria interrompida: parser retornou status fora de review/stale.")
+
+    groups: dict[tuple[str, ...], list[int]] = defaultdict(list)
+    for index, row in enumerate(records):
+        groups[_record_fingerprint(row)].append(index)
+
+    duplicate_ids: dict[int, tuple[str, int]] = {}
+    duplicate_counter = 0
+    for indexes in groups.values():
+        if len(indexes) > 1:
+            duplicate_counter += 1
+            group_id = f"D{duplicate_counter:03d}"
+            for index in indexes:
+                duplicate_ids[index] = (group_id, len(indexes))
+
+    rows: list[dict[str, Any]] = []
+    by_city: Counter[str] = Counter()
+    by_status: Counter[str] = Counter()
+    by_category: Counter[str] = Counter()
+    by_service_date: Counter[str] = Counter()
+    by_updated_date: Counter[str] = Counter()
+    flags_count: Counter[str] = Counter()
+
+    for index, item in enumerate(records):
+        city = str(getattr(item, "municipality_name", "") or "")
+        title = str(getattr(item, "title", "") or "")
+        quantity = getattr(item, "quantity", None)
+        status = str(getattr(item, "status", "unknown"))
+        updated = getattr(item, "source_updated_date", None) or getattr(item, "publication_date", None)
+        service = getattr(item, "service_date", None)
+        flags: list[str] = []
+        if not city:
+            flags.append("missing_section_municipality")
+        if not title:
+            flags.append("missing_job_title")
+        if isinstance(quantity, bool) or not isinstance(quantity, int) or quantity <= 0:
+            flags.append("invalid_vacancy_quantity")
+        if not getattr(item, "source_updated_date", None):
+            flags.append("missing_page_update_date")
+        if not getattr(item, "source_published_date", None):
+            flags.append("missing_initial_publication_date")
+        service_date = _iso_date(service)
+        updated_date = _iso_date(updated)
+        if not service_date:
+            flags.append("missing_or_invalid_service_date")
+        elif service_date > today:
+            flags.append("future_service_date")
+        if updated and not updated_date:
+            flags.append("invalid_page_update_date")
+        elif updated_date and updated_date > today:
+            flags.append("future_page_update_date")
+        elif updated_date and (today - updated_date).days > 14:
+            flags.append("page_update_older_than_14_days")
+        evidence = tuple(getattr(item, "workplace_evidence", ()) or ())
+        if evidence:
+            flags.append("explicit_workplace_evidence_requires_ibge_validation")
+        if getattr(item, "special_category", None) == "PCD":
+            flags.append("pcd_opportunity")
+        if index in duplicate_ids:
+            flags.append("exact_repeated_occurrence_preserved")
+        if status == "stale":
+            flags.append("parser_status_stale")
+
+        duplicate_group, duplicate_size = duplicate_ids.get(index, (None, 1))
+        row = {
+            "record_number": index + 1,
+            "municipality_name": city,
+            "state": getattr(item, "state", None),
+            "title": title,
+            "quantity": quantity,
+            "status": status,
+            "publication_date": getattr(item, "publication_date", None),
+            "source_published_date": getattr(item, "source_published_date", None),
+            "source_updated_date": getattr(item, "source_updated_date", None),
+            "source_updated_at": getattr(item, "source_updated_at", None),
+            "service_date": service,
+            "special_category": getattr(item, "special_category", None),
+            "salary": getattr(item, "salary", None),
+            "education": getattr(item, "education", None),
+            "experience": getattr(item, "experience", None),
+            "section_municipality_name": getattr(item, "section_municipality_name", None),
+            "service_unit": getattr(item, "service_unit", None),
+            "workplace": getattr(item, "workplace", None),
+            "workplace_evidence": " | ".join(evidence),
+            "source_row_occurrence": getattr(item, "source_row_occurrence", None),
+            "duplicate_group": duplicate_group,
+            "duplicate_group_size": duplicate_size,
+            "audit_flags": " | ".join(flags),
+            "warnings": " | ".join(getattr(item, "warnings", ()) or ()),
+            "details": getattr(item, "details", None),
+            "source_url": getattr(item, "source_url", None),
+            "document_url": getattr(item, "document_url", None),
+        }
+        rows.append(row)
+        by_city[city or "Não identificado"] += 1
+        by_status[status] += 1
+        by_category[str(row["special_category"] or "Geral")] += 1
+        by_service_date[str(service or "Não identificada")] += 1
+        by_updated_date[str(updated or "Não identificada")] += 1
+        flags_count.update(flags)
+
+    quantities = [int(row["quantity"]) for row in rows if isinstance(row["quantity"], int) and not isinstance(row["quantity"], bool)]
+    return {
+        "reference_date": today.isoformat(),
+        "records": len(rows),
+        "vacancy_quantity_sum": sum(quantities),
+        "status_counts": dict(sorted(by_status.items())),
+        "municipality_counts": dict(sorted(by_city.items())),
+        "category_counts": dict(sorted(by_category.items())),
+        "service_date_counts": dict(sorted(by_service_date.items())),
+        "page_update_date_counts": dict(sorted(by_updated_date.items())),
+        "duplicate_groups": duplicate_counter,
+        "duplicate_occurrences": sum(1 for row in rows if row["duplicate_group"]),
+        "records_with_workplace_evidence": sum(1 for row in rows if row["workplace_evidence"]),
+        "records_with_missing_update_date": flags_count["missing_page_update_date"],
+        "records_with_future_service_date": flags_count["future_service_date"],
+        "flag_counts": dict(sorted(flags_count.items())),
+        "all_records_review_or_stale": all(row["status"] in {"review", "stale"} for row in rows),
+        "rows": rows,
+    }
+
+
+def render_markdown(report: dict[str, Any]) -> str:
+    lines = [
+        "# Auditoria detalhada SineBahia — somente leitura", "",
+        f"- Data de referência: **{report['reference_date']}**",
+        f"- Registros preservados: **{report['records']}**",
+        f"- Soma das quantidades informadas: **{report['vacancy_quantity_sum']}**",
+        f"- Grupos de ocorrências exatamente repetidas: **{report['duplicate_groups']}** ({report['duplicate_occurrences']} linhas preservadas)",
+        f"- Registros com evidência explícita de local de trabalho: **{report['records_with_workplace_evidence']}**",
+        f"- Registros sem data de atualização: **{report['records_with_missing_update_date']}**",
+        f"- Registros com data de atendimento futura: **{report['records_with_future_service_date']}**",
+        f"- Todos permanecem em review/stale: **{'SIM' if report['all_records_review_or_stale'] else 'NÃO'}**", "",
+        "## Distribuição por município", "",
+    ]
+    for city, count in report["municipality_counts"].items():
+        lines.append(f"- {city}: {count}")
+    lines.extend(["", "## Datas de atualização da página", ""])
+    for value, count in report["page_update_date_counts"].items():
+        lines.append(f"- {value}: {count}")
+    lines.extend(["", "## Sinalizadores de auditoria", ""])
+    for flag, count in report["flag_counts"].items():
+        lines.append(f"- `{flag}`: {count}")
+    lines.extend([
+        "", "## Interpretação e limites", "",
+        "- Cada linha foi mantida individualmente; grupos repetidos são apenas sinalizados, nunca fundidos.",
+        "- O município do cabeçalho é a seção/unidade de atendimento, não prova o local de trabalho.",
+        "- Frases explícitas de local de trabalho precisam de validação municipal pelo catálogo IBGE antes de qualquer reatribuição.",
+        "- A origem oficial não comprova a disponibilidade individual, a empresa contratante ou um link de candidatura.",
+        "- Todos os registros permanecem em `review` ou `stale`; esta auditoria não aprova nem publica vagas.",
+        "- Neon, D5, banco, filas, worker de persistência e criação de candidatas não são utilizados.",
+        "", "Os arquivos JSON e CSV anexados contêm os campos de todos os registros, para conferência individual.", "",
+    ])
+    return "\n".join(lines)
+
+
+def write_artifacts(report: dict[str, Any], output_dir: Path) -> tuple[Path, Path]:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    json_path = output_dir / "sinebahia-auditoria-detalhada.json"
+    csv_path = output_dir / "sinebahia-auditoria-detalhada.csv"
+    payload = {key: value for key, value in report.items() if key != "rows"}
+    payload["rows"] = report["rows"]
+    json_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    with csv_path.open("w", encoding="utf-8-sig", newline="") as output:
+        writer = csv.DictWriter(output, fieldnames=ARTIFACT_FIELDS, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(report["rows"])
+    return json_path, csv_path
+
+
+def run_audit(*, today: date | None = None, stale_after_days: int = 14) -> tuple[dict[str, Any], dict[str, Any]]:
+    if os.environ.get("PUBLISHING_ENABLED", "false").strip().lower() != "false":
+        raise RuntimeError("A auditoria exige PUBLISHING_ENABLED=false.")
+    if os.environ.get("DATABASE_URL", "").strip() or os.environ.get("NEON_DATABASE_URL", "").strip():
+        raise RuntimeError("A auditoria não pode receber credenciais de banco de dados.")
+    reference = today or datetime.now(ZoneInfo("America/Sao_Paulo")).date()
+    metadata, records = BASE._fetch_sinebahia(reference, stale_after_days)
+    report = audit_records(records, today=reference)
+    report["source_metadata"] = metadata
+    report["persistence"] = "disabled"
+    report["candidate_creation"] = "disabled"
+    report["publication"] = "disabled"
+    return report, metadata
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Audita detalhadamente a página oficial SineBahia sem gravação.")
+    parser.add_argument("--stale-after-days", type=int, default=14, choices=range(1, 366))
+    parser.add_argument("--output-dir", type=Path, default=Path("artifacts"))
+    args = parser.parse_args(argv)
+    report, metadata = run_audit(stale_after_days=args.stale_after_days)
+    json_path, csv_path = write_artifacts(report, args.output_dir)
+    markdown = render_markdown(report)
+    markdown += f"\n- HTTP: `{metadata.get('http_status')}`; robots verificado: `{metadata.get('robots_checked')}`; redirecionamentos: `{metadata.get('redirects')}`.\n"
+    markdown += f"\n- Artefatos: `{json_path}` e `{csv_path}`.\n"
+    print(markdown)
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary_path:
+        with Path(summary_path).open("a", encoding="utf-8") as output:
+            output.write(markdown)
+    return 0 if report["all_records_review_or_stale"] and report["records"] > 0 else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
