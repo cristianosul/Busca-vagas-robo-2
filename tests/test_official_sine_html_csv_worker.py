@@ -36,15 +36,17 @@ def _prepare(monkeypatch, source, city_index):
     return saved
 
 
+class FixedDate(date):
+    """Data fixa de teste que preserva os métodos da datetime.date."""
+
+    @classmethod
+    def today(cls):
+        return cls(2026, 12, 27)
+
+
 def test_worker_uses_page_update_date_and_keeps_service_date_as_details(monkeypatch):
     source = _source(SINEBAHIA_URL, "BA", "Feira de Santana", "Vagas do Dia - SineBahia")
     saved = _prepare(monkeypatch, source, {"feira de santana": {"BA"}})
-
-    class FixedDate:
-        @staticmethod
-        def today():
-            return date(2026, 12, 27)
-
     monkeypatch.setattr(worker, "date", FixedDate)
     html = """
     <main>
@@ -116,12 +118,6 @@ def test_worker_reassigns_only_explicit_workplace_after_ibge_validation(monkeypa
         source,
         {"salvador": {"BA"}, "lauro de freitas": {"BA"}},
     )
-
-    class FixedDate:
-        @staticmethod
-        def today():
-            return date(2026, 12, 27)
-
     monkeypatch.setattr(worker, "date", FixedDate)
     html = """
     <main>
