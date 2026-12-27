@@ -36,9 +36,11 @@ def test_new_sources_receive_institutional_trust_only_on_registered_paths():
     assert verified_sine_source_id("https://dados.es.gov.br/dataset/outro", SETADES_CSV_URL) is None
 
 
-def test_sinebahia_parser_extracts_jobs_by_city_and_keeps_future_date_in_review():
+def test_sinebahia_parser_separates_page_update_from_future_service_date():
     html = """
     <html><body><nav>Menu Vagas</nav><main>
+      <h1>Vagas do Dia - SineBahia</h1>
+      <p>Publicado: 22/02/2024 Última atualização: 23/12/2026 às 16:35</p>
       <h2>VAGAS PARA SALVADOR DIA 28/12/2026</h2>
       <h3>ASSISTENTE DE DEPARTAMENTO PESSOAL</h3>
       <p>Superior Completo em Contabilidade</p>
@@ -55,7 +57,7 @@ def test_sinebahia_parser_extracts_jobs_by_city_and_keeps_future_date_in_review(
     """
 
     listings = parse_sinebahia_html(
-        html, source_url=SINEBAHIA_URL, today=date(2026, 12, 26)
+        html, source_url=SINEBAHIA_URL, today=date(2026, 12, 27)
     )
 
     assert len(listings) == 3
@@ -66,9 +68,21 @@ def test_sinebahia_parser_extracts_jobs_by_city_and_keeps_future_date_in_review(
     assert first.quantity == 3
     assert first.education == "Superior Completo em Contabilidade"
     assert first.experience == "Experiência mínima 06 meses na carteira"
-    assert first.publication_date == "2026-12-28"
+    # A data persistida para análise de atualidade é a última atualização real.
+    assert first.publication_date == "2026-12-23"
+    assert first.source_published_date == "2024-02-22"
+    assert first.source_updated_date == "2026-12-23"
+    assert first.source_updated_at == "2026-12-23T16:35"
+    assert first.service_date == "2026-12-28"
     assert first.status == "review"
-    assert any("no futuro" in warning for warning in first.warnings)
+    assert "Publicado: 22/02/2024" not in (first.details or "")
+    assert "Publicação inicial informada pela página: 22/02/2024" in (first.details or "")
+    assert "Última atualização informada pela página: 23/12/2026 às 16:35" in (first.details or "")
+    assert "Data de atendimento indicada na seção: 28/12/2026" in (first.details or "")
+    assert first.section_municipality_name == "Salvador"
+    assert first.workplace is None
+    assert any("data futura de atendimento" in warning for warning in first.warnings)
+    assert not any("última atualização indicada está no futuro" in warning for warning in first.warnings)
     assert "Salário: R$ 3.100,00" in (first.details or "")
 
     pcd = listings[1]
@@ -78,7 +92,9 @@ def test_sinebahia_parser_extracts_jobs_by_city_and_keeps_future_date_in_review(
 
     jequie = listings[2]
     assert jequie.municipality_name == "Jequié"
-    assert jequie.workplace == "SAC"
+    assert jequie.section_municipality_name == "Jequié"
+    assert jequie.workplace is None
+    assert jequie.service_unit == "SAC"
 
 
 def test_sinebahia_parser_requires_exact_origin_and_explicit_city_date_and_quantity():
@@ -98,7 +114,6 @@ def test_sinebahia_parser_requires_exact_origin_and_explicit_city_date_and_quant
     assert parse_sinebahia_html(html_without_quantity, source_url=SINEBAHIA_URL) == []
 
 
-
 def test_sinebahia_parser_recognizes_singular_city_section_without_leaking_previous_city():
     html = """
     <main>
@@ -116,16 +131,95 @@ def test_sinebahia_parser_recognizes_singular_city_section_without_leaking_previ
         ("Cruz Das Almas", "SECRETÁRIA DO LAR"),
     ]
 
-def test_sinebahia_old_listing_becomes_stale_but_never_approved():
+
+def test_sinebahia_old_page_update_becomes_stale_not_just_old_service_date():
     html = """
-    <main><h2>VAGAS PARA SALVADOR DIA 01/11/2026</h2>
-    <h3>ATENDENTE DE LOJA</h3><p>01 VAGA</p></main>
+    <main>
+      <p>Publicado: 22/02/2024 Última atualização: 01/11/2026 às 08:00</p>
+      <h2>VAGAS PARA SALVADOR DIA 28/12/2026</h2>
+      <h3>ATENDENTE DE LOJA</h3><p>01 VAGA</p>
+    </main>
     """
     listings = parse_sinebahia_html(
-        html, source_url=SINEBAHIA_URL, today=date(2026, 12, 1), stale_after_days=14
+        html, source_url=SINEBAHIA_URL, today=date(2026, 12, 27), stale_after_days=14
     )
     assert len(listings) == 1
+    assert listings[0].publication_date == "2026-11-01"
     assert listings[0].status == "stale"
+
+
+def test_sinebahia_missing_page_update_keeps_review_and_does_not_relabel_service_date():
+    html = """
+    <main><h2>VAGAS PARA SALVADOR DIA 28/12/2026</h2>
+    <h3>ATENDENTE DE LOJA</h3><p>01 VAGA</p></main>
+    """
+    listing = parse_sinebahia_html(
+        html, source_url=SINEBAHIA_URL, today=date(2026, 12, 27)
+    )[0]
+    assert listing.publication_date is None
+    assert listing.status == "review"
+    assert any("Última atualização da página não identificada" in item for item in listing.warnings)
+    assert "Data de atendimento indicada na seção: 28/12/2026" in (listing.details or "")
+
+
+def test_sinebahia_repeated_identical_rows_are_preserved_with_distinct_occurrences():
+    html = """
+    <main>
+      <p>Última atualização: 23/12/2026 às 16:35</p>
+      <h2>VAGAS PARA SANTO ANTÔNIO DE JESUS DIA 28/12/2026</h2>
+      <h3>AUXILIAR DE LINHA DE PRODUÇÃO - PCD</h3>
+      <p>Exclusiva para Pessoa com Deficiência</p><p>02 VAGAS</p>
+      <h3>AUXILIAR DE LINHA DE PRODUÇÃO - PCD</h3>
+      <p>Exclusiva para Pessoa com Deficiência</p><p>02 VAGAS</p>
+    </main>
+    """
+    listings = parse_sinebahia_html(
+        html, source_url=SINEBAHIA_URL, today=date(2026, 12, 27)
+    )
+    assert len(listings) == 2
+    assert [item.quantity for item in listings] == [2, 2]
+    assert "Ocorrência repetida no documento: 1/2" in (listings[0].details or "")
+    assert "Ocorrência repetida no documento: 2/2" in (listings[1].details or "")
+    assert [item.source_row_occurrence for item in listings] == [1, 2]
+    assert [item.service_date for item in listings] == ["2026-12-28", "2026-12-28"]
+    from app.official_job_lists import listing_key
+    assert listing_key(listings[0]) != listing_key(listings[1])
+
+
+def test_sinebahia_explicit_workplace_phrases_are_preserved_for_ibge_validation():
+    from app.official_list_worker import _infer_workplace_municipality
+
+    html = """
+    <main>
+      <p>Última atualização: 23/12/2026 às 16:35</p>
+      <h2>VAGAS PARA SALVADOR DIA 28/12/2026</h2>
+      <h3>ASSISTENTE DE LOGÍSTICA</h3>
+      <p>Disponibilidade para trabalhar Lauro de Freitas e conhecimentos em Excel</p>
+      <p>01 VAGA</p>
+      <h3>LÍDER DE MANUTENÇÃO MECÂNICA</h3>
+      <p>Disponibilidade para trabalhar em Simões Filho</p>
+      <p>01 VAGA</p>
+      <h3>AUXILIAR DE SERVIÇOS</h3>
+      <p>Residir em Camaçari</p><p>01 VAGA</p>
+    </main>
+    """
+    listings = parse_sinebahia_html(
+        html, source_url=SINEBAHIA_URL, today=date(2026, 12, 27)
+    )
+    city_index = {
+        "salvador": {"BA"},
+        "lauro de freitas": {"BA"},
+        "simoes filho": {"BA"},
+        "camacari": {"BA"},
+    }
+    assert len(listings) == 3
+    assert _infer_workplace_municipality(listings[0], city_index) == ("Lauro De Freitas", "BA")
+    assert _infer_workplace_municipality(listings[1], city_index) == ("Simoes Filho", "BA")
+    assert _infer_workplace_municipality(listings[2], city_index) is None
+    assert listings[0].workplace is None
+    assert listings[0].workplace_evidence
+    assert listings[0].section_municipality_name == "Salvador"
+    assert listings[2].workplace_evidence == ()
 
 
 def test_setades_resource_discovery_is_host_dataset_path_and_ibge_city_restricted():
