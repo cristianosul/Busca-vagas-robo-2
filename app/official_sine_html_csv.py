@@ -7,6 +7,7 @@ Não cria candidatas, não confirma empresa ou candidatura individual e não pub
 from __future__ import annotations
 
 import csv
+from dataclasses import dataclass, replace
 from datetime import date, datetime
 from html.parser import HTMLParser
 import io
@@ -15,6 +16,20 @@ import unicodedata
 from urllib.parse import urljoin, urlsplit
 
 from app.official_job_lists import OfficialVacancyListing
+
+
+@dataclass(frozen=True)
+class SineBahiaVacancyListing(OfficialVacancyListing):
+    """Registro SineBahia com datas e ocorrência explicitamente tipadas."""
+    source_published_date: str | None = None
+    source_updated_date: str | None = None
+    source_updated_at: str | None = None
+    service_date: str | None = None
+    source_row_occurrence: int | None = None
+    section_municipality_name: str | None = None
+    service_unit: str | None = None
+    workplace_evidence: tuple[str, ...] = ()
+
 
 SINEBAHIA_SOURCE_PATH = "/trabalho/280/vagas-do-dia-sinebahia"
 SETADES_ES_SOURCE_PATH = "/dataset/vagas-de-emprego"
@@ -110,11 +125,11 @@ def _status_and_warnings(
         "Disponibilidade atual da vaga individual não confirmada.",
     ]
     if parsed_date is None:
-        warnings.append("Data de atualização/atendimento não identificada; atualidade não confirmada.")
+        warnings.append("Última atualização da página não identificada; atualidade não confirmada.")
     elif parsed_date > today:
-        warnings.append("Data indicada está no futuro; manter em revisão e conferir a data de atendimento da lista.")
+        warnings.append("Data da última atualização indicada está no futuro; conferir a página original.")
     elif stale:
-        warnings.append("Lista fora da janela de atualidade configurada; consultar uma versão mais recente.")
+        warnings.append("Página fora da janela de atualidade configurada; consultar uma versão mais recente.")
     return status, tuple(warnings)
 
 
@@ -222,17 +237,81 @@ def _is_job_title(line: str) -> bool:
     return True
 
 
+def _sinebahia_page_dates(
+    lines: list[str],
+) -> tuple[date | None, date | None, str | None, str | None]:
+    """Retorna data de publicação inicial, última atualização e horário textual.
+
+    A data do cabeçalho 'VAGAS PARA ... DIA' é a data de atendimento, não a
+    data da última atualização da página. Esta função mantém os conceitos separados.
+    """
+    text = _fold("\n".join(lines))
+    published_match = re.search(
+        r"\bpublicado\s*:\s*(\d{2}/\d{2}/20\d{2})", text
+    )
+    updated_match = re.search(
+        r"\bultima atualizacao\s*:\s*(\d{2}/\d{2}/20\d{2})(?:\s+as\s+(\d{2}:\d{2}))?",
+        text,
+    )
+    published_date = _parse_br_date(published_match.group(1)) if published_match else None
+    updated_date = _parse_br_date(updated_match.group(1)) if updated_match else None
+    updated_clock = updated_match.group(2) if updated_match else None
+    updated_text = (
+        f"{updated_date.strftime('%d/%m/%Y')} às {updated_clock}"
+        if updated_date and updated_clock
+        else (updated_date.strftime("%d/%m/%Y") if updated_date else None)
+    )
+    updated_at = (
+        f"{updated_date.isoformat()}T{updated_clock}"
+        if updated_date and updated_clock
+        else (updated_date.isoformat() if updated_date else None)
+    )
+    return published_date, updated_date, updated_text, updated_at
+
+
+def _explicit_workplace_evidence(lines: list[str]) -> list[str]:
+    """Normaliza somente frases explícitas de local de trabalho.
+
+    A frase normalizada é incluída nos detalhes para que o worker valide o nome
+    contra o catálogo IBGE. Requisitos de residência ("residir em") não contam.
+    """
+    evidence: list[str] = []
+    patterns = (
+        r"\b(?:disponibilidade\s+para\s+)?trabalhar\s+(?:em\s+)?([A-ZÀ-Ü][A-Za-zÀ-ÿ'’\-]*(?:\s+(?:(?:de|da|do|das|dos|e)\s+)?[A-ZÀ-Ü][A-Za-zÀ-ÿ'’\-]*){0,5})",
+        r"\b(?:cidade|localidade|local|munic[ií]pio)\s+de\s+trabalho\s*:\s*([^.;]+)",
+    )
+    for line in lines:
+        folded = _fold(line)
+        if "residir em" in folded or "residencia" in folded:
+            continue
+        for pattern in patterns:
+            match = re.search(pattern, line, flags=re.IGNORECASE)
+            if not match:
+                continue
+            place = re.sub(r"\s+", " ", match.group(1)).strip(" ,:-")
+            if place and len(place) <= 160:
+                normalized = f"Trabalhar em {place}"
+                if _fold(normalized) not in {_fold(item) for item in evidence}:
+                    evidence.append(normalized)
+            break
+    return evidence
+
+
 def _parse_sinebahia_job(
     title: str,
     lines: list[str],
     *,
     city: str,
     workplace: str | None,
-    publication_date: date,
+    service_date: date,
+    source_published_date: date | None,
+    source_updated_date: date | None,
+    source_updated_text: str | None,
+    source_updated_at: str | None,
     source_url: str,
     today: date,
     stale_after_days: int,
-) -> OfficialVacancyListing | None:
+) -> SineBahiaVacancyListing | None:
     quantity = None
     retained: list[str] = []
     for line in lines:
@@ -268,28 +347,49 @@ def _parse_sinebahia_job(
         " pcd" in f" {_fold(line)} " or "pessoa com deficiencia" in _fold(line)
         for line in retained
     ) or "pcd" in _fold(title)
-    details = "\n".join(retained)[:4000] or None
+    workplace_evidence = _explicit_workplace_evidence(retained)
+    details_parts = []
+    # O worker municipal limita a inferência a evidências explícitas próximas
+    # ao início dos detalhes; por isso preservamos essas frases primeiro.
+    details_parts.extend(workplace_evidence)
+    if source_updated_text:
+        details_parts.append(f"Última atualização informada pela página: {source_updated_text}")
+    if source_published_date:
+        details_parts.append(
+            f"Publicação inicial informada pela página: {source_published_date.strftime('%d/%m/%Y')}"
+        )
+    details_parts.append(f"Data de atendimento indicada na seção: {service_date.strftime('%d/%m/%Y')}")
+    details_parts.extend(retained)
+    details = "\n".join(details_parts)[:4000] or None
+
     status, warnings = _status_and_warnings(
-        publication_date,
+        source_updated_date,
         today=today,
         stale_after_days=stale_after_days,
         source_label="SineBahia",
     )
+    if source_updated_date and service_date > today:
+        warnings = (*warnings, "A lista é destinada a uma data futura de atendimento; isso não significa que a página foi atualizada no futuro.")
+    warnings = (*warnings, "O município do cabeçalho identifica a seção de atendimento; não confirma, por si só, o município onde a vaga será exercida.")
     if workplace:
-        warnings = (*warnings, "A seção identifica uma unidade de atendimento; o local de trabalho de cada vaga pode ser diferente.")
+        warnings = (*warnings, "A seção identifica uma unidade de atendimento; ela não deve ser confundida com o local de trabalho da vaga.")
+    if workplace_evidence:
+        warnings = (*warnings, "Há indicação textual de local de trabalho; a cidade só será atribuída após validação pelo catálogo IBGE.")
     if pcd:
         warnings = (*warnings, "A descrição identifica uma oportunidade destinada ou acessível a pessoas com deficiência (PCD).")
-    return OfficialVacancyListing(
+    return SineBahiaVacancyListing(
         municipality_name=city,
         state="BA",
         title=title[:500],
         quantity=quantity,
-        workplace=workplace,
+        # A seção/unidade não é o local de trabalho; preservamos em service_unit.
+        workplace=None,
         contract_type=None,
         salary=salary,
         education=education,
         experience=experience,
-        publication_date=publication_date.isoformat(),
+        # publication_date representa a última atualização da página, não o dia de atendimento.
+        publication_date=source_updated_date.isoformat() if source_updated_date else None,
         source_name="SineBahia - Vagas do Dia",
         source_url=source_url,
         document_url=source_url,
@@ -297,7 +397,52 @@ def _parse_sinebahia_job(
         warnings=tuple(warnings),
         details=details,
         special_category="PCD" if pcd else None,
+        source_published_date=source_published_date.isoformat() if source_published_date else None,
+        source_updated_date=source_updated_date.isoformat() if source_updated_date else None,
+        source_updated_at=source_updated_at,
+        service_date=service_date.isoformat(),
+        section_municipality_name=city,
+        service_unit=workplace,
+        workplace_evidence=tuple(workplace_evidence),
     )
+
+
+def _preserve_repeated_sinebahia_rows(
+    records: list[OfficialVacancyListing],
+) -> list[OfficialVacancyListing]:
+    """Dá identidade local a linhas idênticas repetidas no mesmo documento.
+
+    A ocorrência é acrescentada aos detalhes somente quando há duplicidade
+    exata, fazendo a chave de conteúdo persistente diferenciar cada linha.
+    """
+    def fingerprint(item: OfficialVacancyListing) -> tuple:
+        return (
+            item.document_url, item.publication_date, item.municipality_name,
+            item.state, item.title, item.quantity, item.workplace,
+            item.contract_type, item.salary, item.education, item.experience,
+            item.details, item.special_category,
+        )
+
+    totals: dict[tuple, int] = {}
+    for item in records:
+        key = fingerprint(item)
+        totals[key] = totals.get(key, 0) + 1
+    seen: dict[tuple, int] = {}
+    output: list[OfficialVacancyListing] = []
+    for item in records:
+        key = fingerprint(item)
+        seen[key] = seen.get(key, 0) + 1
+        total = totals[key]
+        if total > 1:
+            marker = f"Ocorrência repetida no documento: {seen[key]}/{total}"
+            details = f"{item.details or ''}\n{marker}".strip()
+            item = replace(
+                item,
+                details=details,
+                source_row_occurrence=seen[key],
+            )
+        output.append(item)
+    return output
 
 
 def parse_sinebahia_html(
@@ -307,11 +452,12 @@ def parse_sinebahia_html(
     today: date | None = None,
     stale_after_days: int = 14,
 ) -> list[OfficialVacancyListing]:
-    """Extrai vagas agrupadas pelas seções 'VAGAS PARA [município] DIA dd/mm/aaaa'.
+    """Interpreta a página oficial sem confundir atualização e dia da lista.
 
-    A página oficial é a referência do documento. Somente cargos com quantidade
-    explícita são emitidos; cidade e data precisam estar no cabeçalho da seção.
-    Todos os registros permanecem em revisão ou stale.
+    A data da seção 'VAGAS PARA ... DIA' vai para os detalhes como data de
+    atendimento. A última atualização da página alimenta publication_date e
+    a classificação de atualidade. Linhas idênticas repetidas são preservadas.
+    Todos os registros permanecem em review ou stale.
     """
     if not is_sinebahia_source(source_url):
         raise ValueError("URL de origem não corresponde à página oficial de vagas do SineBahia.")
@@ -322,6 +468,12 @@ def parse_sinebahia_html(
     parser = _VisibleTextParser()
     parser.feed(html)
     lines = parser.lines()
+    (
+        source_published_date,
+        source_updated_date,
+        source_updated_text,
+        source_updated_at,
+    ) = _sinebahia_page_dates(lines)
     reference = today or date.today()
     city = None
     section_date = None
@@ -338,7 +490,11 @@ def parse_sinebahia_html(
                 active_lines,
                 city=city,
                 workplace=section_workplace,
-                publication_date=section_date,
+                service_date=section_date,
+                source_published_date=source_published_date,
+                source_updated_date=source_updated_date,
+                source_updated_text=source_updated_text,
+                source_updated_at=source_updated_at,
                 source_url=source_url,
                 today=reference,
                 stale_after_days=stale_after_days,
@@ -363,7 +519,7 @@ def parse_sinebahia_html(
         if active_title:
             active_lines.append(line)
     flush()
-    return records
+    return _preserve_repeated_sinebahia_rows(records)
 
 
 class _ResourceLinkParser(HTMLParser):
