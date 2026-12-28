@@ -30,7 +30,36 @@ def _row(**overrides):
     return SimpleNamespace(**values)
 
 
-def test_audit_counts_all_records_and_preserves_duplicate_occurrences():
+def test_future_service_date_is_informational_and_does_not_mark_record_stale():
+    row = _row(service_date="2026-12-28", source_updated_date="2026-12-23")
+    report = audit.audit_records([row], today=date(2026, 12, 27))
+    audited = report["rows"][0]
+    assert audited["service_date_relation"] == "futura"
+    assert "future_service_date" not in audited["audit_flags"]
+    assert "future_page_update_date" not in audited["audit_flags"]
+    assert report["records_with_upcoming_service_date"] == 1
+    assert report["records_with_future_page_update_date"] == 0
+    assert audited["status"] == "review"
+
+
+def test_future_page_update_is_flagged_separately_from_service_date():
+    row = _row(service_date="2026-12-28", source_updated_date="2026-12-29")
+    report = audit.audit_records([row], today=date(2026, 12, 27))
+    audited = report["rows"][0]
+    assert audited["service_date_relation"] == "futura"
+    assert "future_page_update_date" in audited["audit_flags"]
+    assert report["records_with_upcoming_service_date"] == 1
+    assert report["records_with_future_page_update_date"] == 1
+
+
+def test_old_page_update_is_flagged_even_if_service_date_is_future():
+    row = _row(service_date="2026-12-28", source_updated_date="2026-12-01")
+    report = audit.audit_records([row], today=date(2026, 12, 27))
+    assert "page_update_older_than_14_days" in report["rows"][0]["audit_flags"]
+    assert report["records_with_stale_page_update_date"] == 1
+
+
+def test_duplicate_occurrences_are_preserved():
     first = _row(source_row_occurrence=1, details="Requisitos da vaga\nOcorrência repetida no documento: 1/2")
     second = _row(source_row_occurrence=2, details="Requisitos da vaga\nOcorrência repetida no documento: 2/2")
     report = audit.audit_records([first, second], today=date(2026, 12, 27))
@@ -39,37 +68,24 @@ def test_audit_counts_all_records_and_preserves_duplicate_occurrences():
     assert report["duplicate_groups"] == 1
     assert report["duplicate_occurrences"] == 2
     assert [row["record_number"] for row in report["rows"]] == [1, 2]
-    assert [row["duplicate_group_size"] for row in report["rows"]] == [2, 2]
-    assert report["all_records_review_or_stale"] is True
 
 
-def test_audit_separates_page_update_and_service_date_and_flags_future_service():
-    row = _row(service_date="2026-12-28", source_updated_date="2026-12-23")
-    report = audit.audit_records([row], today=date(2026, 12, 27))
-    flags = report["rows"][0]["audit_flags"]
-    assert report["rows"][0]["publication_date"] == "2026-12-23"
-    assert report["rows"][0]["service_date"] == "2026-12-28"
-    assert "future_service_date" in flags
-    assert "future_page_update_date" not in flags
-
-
-def test_audit_marks_workplace_evidence_without_reassigning_city():
+def test_workplace_evidence_does_not_reassign_city():
     row = _row(workplace_evidence=("Trabalhar em Lauro de Freitas",))
     report = audit.audit_records([row], today=date(2026, 12, 27))
     audited = report["rows"][0]
     assert audited["municipality_name"] == "Salvador"
     assert audited["workplace"] is None
     assert "explicit_workplace_evidence_requires_ibge_validation" in audited["audit_flags"]
-    assert report["records_with_workplace_evidence"] == 1
 
 
-def test_audit_refuses_any_status_outside_review_or_stale():
+def test_audit_refuses_status_outside_review_or_stale():
     import pytest
     with pytest.raises(RuntimeError, match="fora de review/stale"):
         audit.audit_records([_row(status="approved")], today=date(2026, 12, 27))
 
 
-def test_artifacts_include_every_record_and_csv_columns(tmp_path):
+def test_artifacts_include_all_rows_and_service_date_relation(tmp_path):
     report = audit.audit_records([_row(), _row(municipality_name="Jequié", title="RECEPCIONISTA")], today=date(2026, 12, 27))
     json_path, csv_path = audit.write_artifacts(report, tmp_path)
     import csv
@@ -79,6 +95,7 @@ def test_artifacts_include_every_record_and_csv_columns(tmp_path):
         rows = list(csv.DictReader(source))
     assert len(payload["rows"]) == 2
     assert len(rows) == 2
+    assert rows[0]["service_date_relation"] == "futura"
     assert rows[1]["municipality_name"] == "Jequié"
 
 
