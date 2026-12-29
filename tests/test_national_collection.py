@@ -77,3 +77,81 @@ def test_global_call_budget_rejects_invalid_values(monkeypatch, value):
     monkeypatch.setenv("SEARCH_MAX_TOTAL_CALLS_PER_RUN", value)
     with pytest.raises(ValueError, match="SEARCH_MAX_TOTAL_CALLS_PER_RUN"):
         national_collection._configured_global_call_budget()
+
+@pytest.mark.parametrize(
+    "configured_budget, expected_global_budget",
+    [(None, 10), ("4", 4), ("40", 10)],
+)
+def test_run_next_batch_enforces_a_shared_global_provider_budget(
+    monkeypatch, configured_budget, expected_global_budget
+):
+    municipality = type(
+        "Municipality",
+        (),
+        {"code": "4305108", "name": "Caxias do Sul", "state": "RS"},
+    )()
+    monkeypatch.setattr(national_collection, "_balanced_catalog", lambda: [municipality])
+    monkeypatch.setattr(national_collection, "municipality_batch_count", lambda: 1)
+    monkeypatch.setattr(
+        national_collection,
+        "get_batch_progress",
+        lambda _batch_index: {"total": 1, "pending": 1, "running": 0},
+    )
+    monkeypatch.setattr(
+        national_collection,
+        "recover_interrupted_municipalities",
+        lambda **_kwargs: 0,
+    )
+    monkeypatch.setenv("EXA_API_KEY", "fake-key")
+    if configured_budget is None:
+        monkeypatch.delenv("SEARCH_MAX_TOTAL_CALLS_PER_RUN", raising=False)
+    else:
+        monkeypatch.setenv("SEARCH_MAX_TOTAL_CALLS_PER_RUN", configured_budget)
+
+    captured = {}
+
+    from app.provider_fallback import FallbackSearchEngine
+
+    class DummyProvider:
+        name = "exa"
+        calls_made = 0
+        max_calls = 10
+
+        def search(self, query, *, limit):
+            return []
+
+    def fake_builder(*, max_calls_per_provider, max_total_calls):
+        captured["max_calls_per_provider"] = max_calls_per_provider
+        captured["max_total_calls"] = max_total_calls
+        return FallbackSearchEngine(
+            [DummyProvider()],
+            max_total_calls=max_total_calls,
+        )
+
+    monkeypatch.setattr(
+        national_collection,
+        "build_configured_search_engine",
+        fake_builder,
+    )
+    monkeypatch.setattr(
+        national_collection,
+        "run_worker",
+        lambda *_args, **_kwargs: {
+            "failed": 0,
+            "paused_due_to_quota": False,
+            "attempted": 1,
+        },
+    )
+
+    result = national_collection.run_next_batch(
+        max_municipalities=5,
+        max_queries=10,
+    )
+
+    assert captured == {
+        "max_calls_per_provider": 10,
+        "max_total_calls": expected_global_budget,
+    }
+    assert result["global_usage"]["max_calls"] == expected_global_budget
+    assert result["query_budget"] == 10
+

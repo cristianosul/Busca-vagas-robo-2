@@ -114,6 +114,40 @@ def test_sinebahia_parser_requires_exact_origin_and_explicit_city_date_and_quant
     assert parse_sinebahia_html(html_without_quantity, source_url=SINEBAHIA_URL) == []
 
 
+def test_sinebahia_parser_recognizes_headers_without_dia_and_flushes_previous_city():
+    html = """
+    <main>
+      <h2>VAGAS PARA SALVADOR DIA 29/12/2026</h2>
+      <h3>AUXILIAR DE LIMPEZA</h3>
+      <p>01 VAGA</p>
+      <h2>VAGAS PARA LAURO DE FREITAS 29/12/2026</h2>
+      <h3>OPERADOR DE CAIXA</h3>
+      <p>01 VAGA</p>
+      <h2>VAGA PARA CAMAÇARI 29/12/2026</h2>
+      <h3>ATENDENTE</h3>
+      <p>01 VAGA</p>
+    </main>
+    """
+    listings = parse_sinebahia_html(
+        html, source_url=SINEBAHIA_URL, today=date(2026, 12, 29)
+    )
+
+    assert [(item.municipality_name, item.title) for item in listings] == [
+        ("Salvador", "AUXILIAR DE LIMPEZA"),
+        ("Lauro De Freitas", "OPERADOR DE CAIXA"),
+        ("Camaçari", "ATENDENTE"),
+    ]
+    assert [item.section_municipality_name for item in listings] == [
+        "Salvador", "Lauro De Freitas", "Camaçari"
+    ]
+    assert all(item.service_date == "2026-12-29" for item in listings)
+    assert all(item.workplace is None for item in listings)
+    assert all(item.workplace_evidence == () for item in listings)
+    assert "VAGAS PARA LAURO DE FREITAS" not in (listings[0].details or "")
+    assert "VAGA PARA CAMAÇARI" not in (listings[1].details or "")
+    assert all(item.status == "review" for item in listings)
+
+
 def test_sinebahia_parser_recognizes_singular_city_section_without_leaking_previous_city():
     html = """
     <main>
