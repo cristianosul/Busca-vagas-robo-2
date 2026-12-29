@@ -33,13 +33,13 @@ def load_ibge_catalog(path: str | Path) -> list[dict[str, str]]:
         code = item.get("codigo_ibge")
         uf = item.get("uf")
         if isinstance(name, str) and isinstance(code, str) and isinstance(uf, str):
-            output.append({
-                "municipio": name,
-                "codigo_ibge": code,
-                "uf": uf,
-            })
+            if re.fullmatch(r"\d{7}", code):
+                output.append({"municipio": name, "codigo_ibge": code, "uf": uf})
     if not output:
         raise ValueError("Catálogo IBGE não contém registros válidos.")
+    declared_total = payload.get("total_municipios")
+    if isinstance(declared_total, int) and declared_total != len(output):
+        raise ValueError("Quantidade de municípios não confere com o total declarado no catálogo IBGE.")
     return output
 
 
@@ -55,7 +55,7 @@ def validate_workplace_evidence(
     *,
     expected_uf: str = "Bahia",
 ) -> dict[str, Any]:
-    """Retorna confirmado, ambiguo ou nao_identificado; nunca faz aproximação automática."""
+    """Retorna confirmado, ambiguo ou nao_identificado; nunca aproxima automaticamente."""
     if isinstance(evidence, str):
         evidence_items = [evidence] if evidence.strip() else []
     else:
@@ -85,12 +85,10 @@ def validate_workplace_evidence(
                 partial_candidates[row["codigo_ibge"]] = row
             continue
 
-        # Somente sugere candidatos quando o texto é prefixo inequívoco de
-        # um nome do catálogo. Não converte abreviações em município confirmado.
+        # Prefixos podem sugerir candidatos, mas nunca confirmar um município.
         prefix = [
             row for row in uf_rows
-            if _fold(row["municipio"]).startswith(folded)
-            and len(folded) >= 4
+            if _fold(row["municipio"]).startswith(folded) and len(folded) >= 4
         ]
         for row in prefix:
             partial_candidates[row["codigo_ibge"]] = row
@@ -99,12 +97,9 @@ def validate_workplace_evidence(
     if len(exact_matches) == 1 and not partial_candidates and not unresolved_texts:
         row = next(iter(exact_matches.values()))
         return {
-            "status": "confirmado",
-            "municipio": row["municipio"],
-            "codigo_ibge": row["codigo_ibge"],
-            "uf": row["uf"],
-            "candidatos": [],
-            "evidencias": evidence_items,
+            "status": "confirmado", "municipio": row["municipio"],
+            "codigo_ibge": row["codigo_ibge"], "uf": row["uf"],
+            "candidatos": [], "evidencias": evidence_items,
             "motivo": "Nome exato encontrado no catálogo IBGE.",
         }
 
@@ -112,13 +107,9 @@ def validate_workplace_evidence(
         for row in exact_matches.values():
             partial_candidates[row["codigo_ibge"]] = row
         return {
-            "status": "ambiguo",
-            "municipio": None,
-            "codigo_ibge": None,
+            "status": "ambiguo", "municipio": None, "codigo_ibge": None,
             "uf": expected_uf,
-            "candidatos": sorted(
-                partial_candidates.values(), key=lambda item: item["municipio"]
-            ),
+            "candidatos": sorted(partial_candidates.values(), key=lambda item: item["municipio"]),
             "evidencias": evidence_items,
             "motivo": "A evidência cita mais de um município; não é possível escolher um local único.",
         }
@@ -129,40 +120,27 @@ def validate_workplace_evidence(
 
     if partial_candidates or unresolved_texts:
         return {
-            "status": "ambiguo",
-            "municipio": None,
-            "codigo_ibge": None,
+            "status": "ambiguo", "municipio": None, "codigo_ibge": None,
             "uf": expected_uf,
-            "candidatos": sorted(
-                partial_candidates.values(), key=lambda item: item["municipio"]
-            ),
+            "candidatos": sorted(partial_candidates.values(), key=lambda item: item["municipio"]),
             "evidencias": evidence_items,
             "motivo": "Texto incompleto, abreviado ou não corresponde a um único nome municipal exato.",
         }
 
     return {
-        "status": "nao_identificado",
-        "municipio": None,
-        "codigo_ibge": None,
-        "uf": expected_uf,
-        "candidatos": [],
-        "evidencias": evidence_items,
+        "status": "nao_identificado", "municipio": None, "codigo_ibge": None,
+        "uf": expected_uf, "candidatos": [], "evidencias": evidence_items,
         "motivo": "Nenhuma evidência textual de local de trabalho.",
     }
 
 
 def validate_record_workplace(
-    record: dict[str, Any],
-    catalog: list[dict[str, str]],
-    *,
-    expected_uf: str = "Bahia",
+    record: dict[str, Any], catalog: list[dict[str, str]], *, expected_uf: str = "Bahia"
 ) -> dict[str, Any]:
     """Enriquece uma cópia do registro; preserva os campos originais."""
     result = dict(record)
     validation = validate_workplace_evidence(
-        record.get("workplace_evidence", ""),
-        catalog,
-        expected_uf=expected_uf,
+        record.get("workplace_evidence", ""), catalog, expected_uf=expected_uf
     )
     result.update({
         "workplace_ibge_status": validation["status"],
@@ -173,7 +151,6 @@ def validate_record_workplace(
         ),
         "workplace_ibge_reason": validation["motivo"],
     })
-    # Garantia explícita: município da seção/unidade SINE não é reatribuído.
     return result
 
 
