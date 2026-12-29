@@ -94,7 +94,7 @@ def _provider_keys_configured() -> bool:
 
 
 def _configured_global_call_budget() -> int | None:
-    """Lê um teto global opcional, sem alterar workflows que não o definam."""
+    """Lê um limite adicional opcional para reduzir o teto global calculado."""
     raw = os.getenv("SEARCH_MAX_TOTAL_CALLS_PER_RUN", "").strip()
     if not raw:
         return None
@@ -183,7 +183,14 @@ def run_next_batch(
     allowed_attempts = min(max_municipalities, max_queries // 2)
     query_budget = allowed_attempts * 2
 
-    global_call_budget = _configured_global_call_budget()
+    # O teto do lote é global, não multiplicado pelo número de provedores.
+    # A variável de ambiente pode reduzi-lo ainda mais, nunca aumentá-lo.
+    configured_budget = _configured_global_call_budget()
+    global_call_budget = (
+        min(query_budget, configured_budget)
+        if configured_budget is not None
+        else query_budget
+    )
     search_engine = build_configured_search_engine(
         max_calls_per_provider=query_budget,
         max_total_calls=global_call_budget,

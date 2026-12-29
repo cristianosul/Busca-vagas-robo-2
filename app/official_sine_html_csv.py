@@ -183,14 +183,22 @@ class _VisibleTextParser(HTMLParser):
 
 def _sinebahia_section(line: str) -> tuple[str, date, str | None] | None:
     cleaned = re.sub(r"^#+\s*", "", line).strip()
+    # A página publica cabeçalhos nos dois formatos: com "DIA" e apenas
+    # com a data ao final. A âncora impede que uma data dentro da descrição
+    # de uma vaga seja confundida com uma nova seção municipal.
     match = re.match(
-        r"^vagas?\s+para\s+(.+?)\s+dia\s+(\d{2}/\d{2}/20\d{2})$",
+        r"^vagas?\s+para\s+(.+?)\s+(?:dia\s+)?(\d{2}/\d{2}/20\d{2})$",
         _fold(cleaned),
     )
     if not match:
         return None
     raw_location = cleaned[cleaned.casefold().find("para") + 4:]
-    raw_location = re.sub(r"\s+dia\s+\d{2}/\d{2}/20\d{2}\s*$", "", raw_location, flags=re.IGNORECASE).strip(" -")
+    raw_location = re.sub(
+        r"\s+(?:dia\s+)?\d{2}/\d{2}/20\d{2}\s*$",
+        "",
+        raw_location,
+        flags=re.IGNORECASE,
+    ).strip(" -")
     parsed_date = _parse_br_date(match.group(2))
     if not parsed_date:
         return None
