@@ -57,7 +57,7 @@ def validate_workplace_evidence(
 ) -> dict[str, Any]:
     """Retorna confirmado, ambiguo ou nao_identificado; nunca aproxima automaticamente."""
     if isinstance(evidence, str):
-        evidence_items = [evidence] if evidence.strip() else []
+        evidence_items = [part.strip() for part in evidence.split("|") if part.strip()]
     else:
         evidence_items = [str(item) for item in (evidence or ()) if str(item).strip()]
 
@@ -85,7 +85,7 @@ def validate_workplace_evidence(
                 partial_candidates[row["codigo_ibge"]] = row
             continue
 
-        # Prefixos podem sugerir candidatos, mas nunca confirmar um município.
+        # Prefixos sugerem candidatos, mas nunca confirmam um município.
         prefix = [
             row for row in uf_rows
             if _fold(row["municipio"]).startswith(folded) and len(folded) >= 4

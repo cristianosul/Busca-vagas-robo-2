@@ -8,6 +8,10 @@ Datas distintas:
 - service_date: dia para o qual a lista de atendimento foi preparada.
 Uma data de atendimento futura é informativa e não torna a página futura ou
 obsoleta. Somente a data de atualização da página determina atualidade.
+
+Os locais de trabalho explicitamente extraídos são validados separadamente
+pelo catálogo IBGE. Essa validação nunca altera o município da seção, o campo
+workplace, o status do registro ou qualquer dado persistido.
 """
 from __future__ import annotations
 
@@ -40,14 +44,24 @@ sys.modules[_spec.name] = _wrapper
 _spec.loader.exec_module(_wrapper)
 BASE = _wrapper.base
 
+IBGE_VALIDATOR_PATH = SCRIPTS_DIR / "validar_locais_trabalho_sinebahia_ibge.py"
+IBGE_CATALOG_PATH = REPO_ROOT / "data" / "ibge" / "municipios.json"
+_ibge_spec = importlib.util.spec_from_file_location("sinebahia_workplace_ibge_validator", IBGE_VALIDATOR_PATH)
+if _ibge_spec is None or _ibge_spec.loader is None:
+    raise RuntimeError("Não foi possível carregar o validador IBGE de locais de trabalho.")
+IBGE_VALIDATOR = importlib.util.module_from_spec(_ibge_spec)
+sys.modules[_ibge_spec.name] = IBGE_VALIDATOR
+_ibge_spec.loader.exec_module(IBGE_VALIDATOR)
+
 ARTIFACT_FIELDS = (
     "record_number", "municipality_name", "state", "title", "quantity", "status",
     "publication_date", "source_published_date", "source_updated_date", "source_updated_at",
     "service_date", "service_date_relation", "special_category", "salary", "education",
     "experience", "section_municipality_name", "service_unit", "workplace",
-    "workplace_evidence", "source_row_occurrence", "duplicate_group",
-    "duplicate_group_size", "audit_flags", "warnings", "details", "source_url",
-    "document_url",
+    "workplace_evidence", "workplace_ibge_status", "workplace_municipality",
+    "workplace_ibge_code", "workplace_ibge_candidates", "workplace_ibge_reason",
+    "source_row_occurrence", "duplicate_group", "duplicate_group_size", "audit_flags",
+    "warnings", "details", "source_url", "document_url",
 )
 
 
@@ -78,7 +92,10 @@ def _record_fingerprint(item: Any) -> tuple[str, ...]:
     ))
 
 
-def audit_records(records: list[Any], *, today: date) -> dict[str, Any]:
+def audit_records(
+    records: list[Any], *, today: date,
+    ibge_catalog: list[dict[str, str]] | None = None,
+) -> dict[str, Any]:
     """Audita todas as linhas sem fundir ocorrências repetidas."""
     if not isinstance(today, date):
         raise ValueError("today precisa ser uma data.")
@@ -86,6 +103,8 @@ def audit_records(records: list[Any], *, today: date) -> dict[str, Any]:
                         if getattr(row, "status", None) not in {"review", "stale"}]
     if invalid_statuses:
         raise RuntimeError("Auditoria interrompida: parser retornou status fora de review/stale.")
+
+    catalog = ibge_catalog if ibge_catalog is not None else IBGE_VALIDATOR.load_ibge_catalog(IBGE_CATALOG_PATH)
 
     groups: dict[tuple[str, ...], list[int]] = defaultdict(list)
     for index, row in enumerate(records):
@@ -138,7 +157,6 @@ def audit_records(records: list[Any], *, today: date) -> dict[str, Any]:
         if not service_date:
             flags.append("missing_or_invalid_service_date")
         elif service_date > today:
-            # Informação de agenda: não é falha de atualidade da página.
             service_relation = "futura"
             upcoming_service_count += 1
         elif service_date == today:
@@ -196,6 +214,15 @@ def audit_records(records: list[Any], *, today: date) -> dict[str, Any]:
             "source_url": getattr(item, "source_url", None),
             "document_url": getattr(item, "document_url", None),
         }
+
+        # Acrescenta apenas evidência de validação. Não muda cidade, workplace ou status.
+        row = IBGE_VALIDATOR.validate_record_workplace(row, catalog, expected_uf="Bahia")
+        if evidence and row["workplace_ibge_status"] == "confirmado":
+            flags.append("workplace_municipality_confirmed_by_ibge")
+        elif evidence and row["workplace_ibge_status"] == "ambiguo":
+            flags.append("workplace_municipality_ambiguous_ibge")
+        row["audit_flags"] = " | ".join(flags)
+
         rows.append(row)
         by_city[city or "Não identificado"] += 1
         by_status[status] += 1
@@ -206,6 +233,8 @@ def audit_records(records: list[Any], *, today: date) -> dict[str, Any]:
 
     quantities = [int(row["quantity"]) for row in rows
                   if isinstance(row["quantity"], int) and not isinstance(row["quantity"], bool)]
+    workplace_rows = [row for row in rows if row["workplace_evidence"]]
+    workplace_validation_counts = IBGE_VALIDATOR.summarize_workplace_validation(workplace_rows)
     return {
         "reference_date": today.isoformat(),
         "records": len(rows),
@@ -217,7 +246,10 @@ def audit_records(records: list[Any], *, today: date) -> dict[str, Any]:
         "page_update_date_counts": dict(sorted(by_updated_date.items())),
         "duplicate_groups": duplicate_counter,
         "duplicate_occurrences": sum(1 for row in rows if row["duplicate_group"]),
-        "records_with_workplace_evidence": sum(1 for row in rows if row["workplace_evidence"]),
+        "records_with_workplace_evidence": len(workplace_rows),
+        "workplace_ibge_validation_counts": workplace_validation_counts,
+        "records_with_ibge_confirmed_workplace": workplace_validation_counts["confirmado"],
+        "records_with_ambiguous_workplace": workplace_validation_counts["ambiguo"],
         "records_with_missing_update_date": flags_count["missing_page_update_date"],
         "records_with_upcoming_service_date": upcoming_service_count,
         "records_with_future_page_update_date": future_update_count,
@@ -236,13 +268,32 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"- Soma das quantidades informadas: **{report['vacancy_quantity_sum']}**",
         f"- Grupos de ocorrências exatamente repetidas: **{report['duplicate_groups']}** ({report['duplicate_occurrences']} linhas preservadas)",
         f"- Registros com evidência explícita de local de trabalho: **{report['records_with_workplace_evidence']}**",
+        f"- Locais de trabalho confirmados pelo IBGE: **{report['records_with_ibge_confirmed_workplace']}**",
+        f"- Locais de trabalho ambíguos pelo IBGE: **{report['records_with_ambiguous_workplace']}**",
         f"- Registros sem data de atualização da página: **{report['records_with_missing_update_date']}**",
         f"- Registros com atendimento em data futura: **{report['records_with_upcoming_service_date']}** (informativo; não indica página futura ou vaga obsoleta)",
         f"- Registros com atualização da página em data futura: **{report['records_with_future_page_update_date']}**",
         f"- Registros com atualização da página acima de 14 dias: **{report['records_with_stale_page_update_date']}**",
         f"- Todos permanecem em review/stale: **{'SIM' if report['all_records_review_or_stale'] else 'NÃO'}**", "",
-        "## Distribuição por município", "",
+        "## Validação IBGE dos locais de trabalho", "",
     ]
+    for row in report["rows"]:
+        if not row["workplace_evidence"]:
+            continue
+        result = row["workplace_ibge_status"]
+        place = row["workplace_municipality"] or "não confirmado"
+        code = f" (IBGE {row['workplace_ibge_code']})" if row["workplace_ibge_code"] else ""
+        candidates = f"; candidatos: {row['workplace_ibge_candidates']}" if row["workplace_ibge_candidates"] else ""
+        lines.append(
+            f"- Registro {row['record_number']} — {row['title']}: `{row['workplace_evidence']}` → "
+            f"**{result}**; {place}{code}{candidates}. {row['workplace_ibge_reason']}"
+        )
+    counts = report["workplace_ibge_validation_counts"]
+    lines.extend([
+        "", f"- Resumo da validação (somente registros com evidência): confirmado {counts['confirmado']}; "
+        f"ambíguo {counts['ambiguo']}; não identificado {counts['nao_identificado']}.",
+        "", "## Distribuição por município da seção", "",
+    ])
     for city, count in report["municipality_counts"].items():
         lines.append(f"- {city}: {count}")
     lines.extend(["", "## Datas de atendimento (agenda da lista)", ""])
@@ -260,7 +311,8 @@ def render_markdown(report: dict[str, Any]) -> str:
         "- A atualidade é avaliada pela última atualização da página, separadamente da data de atendimento.",
         "- Cada linha foi mantida individualmente; grupos repetidos são apenas sinalizados, nunca fundidos.",
         "- O município do cabeçalho é a seção/unidade de atendimento, não prova o local de trabalho.",
-        "- Frases explícitas de local de trabalho precisam de validação municipal pelo catálogo IBGE antes de qualquer reatribuição.",
+        "- A validação IBGE identifica somente nomes municipais exatos; abreviações e textos com mais de um local permanecem ambíguos.",
+        "- O resultado IBGE é evidência geográfica, não confirmação da disponibilidade individual da vaga.",
         "- A origem oficial não comprova a disponibilidade individual, a empresa contratante ou um link de candidatura.",
         "- Todos os registros permanecem em `review` ou `stale`; esta auditoria não aprova nem publica vagas.",
         "- Neon, D5, banco, filas, worker de persistência e criação de candidatas não são utilizados.",
@@ -287,8 +339,16 @@ def run_audit(*, today: date | None = None, stale_after_days: int = 14) -> tuple
     if os.environ.get("DATABASE_URL", "").strip() or os.environ.get("NEON_DATABASE_URL", "").strip():
         raise RuntimeError("A auditoria não pode receber credenciais de banco de dados.")
     reference = today or datetime.now(ZoneInfo("America/Sao_Paulo")).date()
+    # Falha explicitamente se o catálogo estiver ausente ou inconsistente;
+    # nunca executa silenciosamente uma auditoria sem validação IBGE.
+    catalog = IBGE_VALIDATOR.load_ibge_catalog(IBGE_CATALOG_PATH)
     metadata, records = BASE._fetch_sinebahia(reference, stale_after_days)
-    report = audit_records(records, today=reference)
+    report = audit_records(records, today=reference, ibge_catalog=catalog)
+    report["ibge_catalog"] = {
+        "path": "data/ibge/municipios.json",
+        "municipalities_loaded": len(catalog),
+        "source": "IBGE - Divisão Territorial Brasileira",
+    }
     report["source_metadata"] = metadata
     report["persistence"] = "disabled"
     report["candidate_creation"] = "disabled"
@@ -304,6 +364,7 @@ def main(argv: list[str] | None = None) -> int:
     report, metadata = run_audit(stale_after_days=args.stale_after_days)
     json_path, csv_path = write_artifacts(report, args.output_dir)
     markdown = render_markdown(report)
+    markdown += f"\n- Catálogo IBGE: `{report['ibge_catalog']['municipalities_loaded']}` municípios carregados.\n"
     markdown += f"\n- HTTP: `{metadata.get('http_status')}`; robots verificado: `{metadata.get('robots_checked')}`; redirecionamentos: `{metadata.get('redirects')}`.\n"
     markdown += f"\n- Artefatos: `{json_path}` e `{csv_path}`.\n"
     print(markdown)
