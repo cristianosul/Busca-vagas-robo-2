@@ -23,7 +23,7 @@ on:
           - "20"
         default: "5"
       max_queries:
-        description: Teto de chamadas por provedor nesta execução (2 a 40, número par)
+        description: Teto global de chamadas compartilhado entre provedores (2 a 40, número par)
         required: true
         type: choice
         options:
