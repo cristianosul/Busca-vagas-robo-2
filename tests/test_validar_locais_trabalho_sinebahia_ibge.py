@@ -26,6 +26,7 @@ def test_exact_municipality_is_confirmed():
     assert result["status"] == "confirmado"
     assert result["municipio"] == "Lauro de Freitas"
     assert result["codigo_ibge"] == "2919207"
+    assert result["candidate_status"] == "confirmed"
 
 
 def test_accents_and_case_are_normalized():
@@ -34,11 +35,16 @@ def test_accents_and_case_are_normalized():
     assert result["codigo_ibge"] == "2930709"
 
 
-def test_abbreviated_lauro_is_ambiguous_not_confirmed():
+def test_abbreviated_lauro_is_candidate_but_never_confirmed():
     result = validator.validate_workplace_evidence("Trabalhar em Lauro", _catalog())
-    assert result["status"] == "ambiguo"
+    assert result["status"] == "ambiguo"  # compatibilidade com o contrato atual
     assert result["municipio"] is None
+    assert result["codigo_ibge"] is None
     assert [item["municipio"] for item in result["candidatos"]] == ["Lauro de Freitas"]
+    assert result["candidate_status"] == "candidate"
+    assert result["candidate_municipio"] == "Lauro de Freitas"
+    assert result["candidate_codigo_ibge"] == "2919207"
+    assert "não confirmado" in result["motivo"]
 
 
 def test_two_municipalities_are_not_auto_selected():
@@ -48,6 +54,8 @@ def test_two_municipalities_are_not_auto_selected():
     assert result["status"] == "ambiguo"
     assert result["municipio"] is None
     assert len(result["candidatos"]) == 2
+    assert result["candidate_status"] == "ambiguous"
+    assert result["candidate_codigo_ibge"] is None
 
 
 def test_pipe_separated_evidence_is_validated_as_distinct_places():
@@ -57,6 +65,7 @@ def test_pipe_separated_evidence_is_validated_as_distinct_places():
     assert result["status"] == "ambiguo"
     assert result["municipio"] is None
     assert len(result["candidatos"]) == 2
+    assert result["candidate_status"] == "ambiguous"
 
 
 def test_unknown_text_is_not_mapped():
@@ -65,20 +74,30 @@ def test_unknown_text_is_not_mapped():
     )
     assert result["status"] == "ambiguo"
     assert result["municipio"] is None
+    assert result["candidate_status"] == "ambiguous"
+    assert result["candidate_codigo_ibge"] is None
 
 
 def test_record_enrichment_does_not_change_section_city_or_status():
-    row = {"municipality_name": "Salvador", "status": "review", "workplace_evidence": "Trabalhar em Itajuípe"}
+    row = {
+        "municipality_name": "Salvador", "status": "review",
+        "workplace": None, "workplace_evidence": "Trabalhar em Lauro",
+    }
     result = validator.validate_record_workplace(row, _catalog())
     assert result["municipality_name"] == "Salvador"
     assert result["status"] == "review"
-    assert result["workplace_municipality"] == "Itajuípe"
-    assert result["workplace_ibge_code"] == "2915502"
+    assert result["workplace"] is None
+    assert result["workplace_municipality"] is None
+    assert result["workplace_ibge_status"] == "ambiguo"
+    assert result["workplace_ibge_candidate_status"] == "candidate"
+    assert result["workplace_ibge_candidate_municipality"] == "Lauro de Freitas"
+    assert result["workplace_ibge_candidate_code"] == "2919207"
 
 
 def test_empty_evidence_is_not_identified():
     result = validator.validate_workplace_evidence([], _catalog())
     assert result["status"] == "nao_identificado"
+    assert result["candidate_status"] == "none"
 
 
 def test_catalog_loader_reads_repository_shape(tmp_path):
