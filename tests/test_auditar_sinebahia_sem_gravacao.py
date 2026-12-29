@@ -97,6 +97,7 @@ def test_artifacts_include_all_rows_and_service_date_relation(tmp_path):
     assert len(rows) == 2
     assert rows[0]["service_date_relation"] == "futura"
     assert rows[1]["municipality_name"] == "Jequié"
+    assert "workplace_ibge_status" in rows[0]
 
 
 def test_audit_script_does_not_import_worker_or_repository():
@@ -123,6 +124,7 @@ def test_run_audit_requires_publishing_disabled_and_no_database(monkeypatch):
     assert report["candidate_creation"] == "disabled"
     assert report["publication"] == "disabled"
     assert metadata["http_status"] == 200
+    assert report["ibge_catalog"]["municipalities_loaded"] >= 2
 
 
 def test_run_audit_refuses_database_credentials(monkeypatch):

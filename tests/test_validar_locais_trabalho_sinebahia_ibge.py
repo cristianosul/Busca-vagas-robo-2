@@ -50,6 +50,15 @@ def test_two_municipalities_are_not_auto_selected():
     assert len(result["candidatos"]) == 2
 
 
+def test_pipe_separated_evidence_is_validated_as_distinct_places():
+    result = validator.validate_workplace_evidence(
+        "Trabalhar em Itajuípe | Trabalhar em Barra do Choça", _catalog()
+    )
+    assert result["status"] == "ambiguo"
+    assert result["municipio"] is None
+    assert len(result["candidatos"]) == 2
+
+
 def test_unknown_text_is_not_mapped():
     result = validator.validate_workplace_evidence(
         "Trabalhar em Estação da Embasa na BA-415", _catalog()
