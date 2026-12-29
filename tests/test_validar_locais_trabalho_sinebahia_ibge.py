@@ -43,8 +43,7 @@ def test_abbreviated_lauro_is_ambiguous_not_confirmed():
 
 def test_two_municipalities_are_not_auto_selected():
     result = validator.validate_workplace_evidence(
-        ["Trabalhar em Vitória da Conquista", "Trabalhar em Barra do Choça"],
-        _catalog(),
+        ["Trabalhar em Vitória da Conquista", "Trabalhar em Barra do Choça"], _catalog()
     )
     assert result["status"] == "ambiguo"
     assert result["municipio"] is None
@@ -60,11 +59,7 @@ def test_unknown_text_is_not_mapped():
 
 
 def test_record_enrichment_does_not_change_section_city_or_status():
-    row = {
-        "municipality_name": "Salvador",
-        "status": "review",
-        "workplace_evidence": "Trabalhar em Itajuípe",
-    }
+    row = {"municipality_name": "Salvador", "status": "review", "workplace_evidence": "Trabalhar em Itajuípe"}
     result = validator.validate_record_workplace(row, _catalog())
     assert result["municipality_name"] == "Salvador"
     assert result["status"] == "review"
@@ -82,3 +77,13 @@ def test_catalog_loader_reads_repository_shape(tmp_path):
     path.write_text(json.dumps({"municipios": _catalog()}), encoding="utf-8")
     loaded = validator.load_ibge_catalog(path)
     assert len(loaded) == 7
+
+
+def test_real_repository_catalog_contains_itajuipe_and_lauro_de_freitas():
+    path = ROOT / "data" / "ibge" / "municipios.json"
+    if not path.exists():
+        return
+    loaded = validator.load_ibge_catalog(path)
+    by_code = {row["codigo_ibge"]: row["municipio"] for row in loaded}
+    assert by_code["2915502"] == "Itajuípe"
+    assert by_code["2919207"] == "Lauro de Freitas"
