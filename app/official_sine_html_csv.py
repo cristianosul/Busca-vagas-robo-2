@@ -269,27 +269,63 @@ def _sinebahia_page_dates(
     return published_date, updated_date, updated_text, updated_at
 
 
-def _explicit_workplace_evidence(lines: list[str]) -> list[str]:
-    """Normaliza somente frases explícitas de local de trabalho.
+def _clean_workplace_candidate(value: str) -> str | None:
+    """Remove contexto de requisito/atividade que não representa município."""
+    place = re.sub(r"\s+", " ", str(value or "")).strip(" \t\r\n.,;:-")
+    place = re.sub(r"^(?:em)\s+", "", place, flags=re.IGNORECASE).strip()
+    if not place:
+        return None
 
-    A frase normalizada é incluída nos detalhes para que o worker valide o nome
-    contra o catálogo IBGE. Requisitos de residência ("residir em") não contam.
+    # Em linhas como "trabalhar em Lauro e Habilitação (B)", a expressão
+    # depois de "e" é requisito de CNH, não parte do município.
+    trailing_requirement = re.search(
+        r"\s+e\s+(?:habilita[cç][aã]o|cnh|conhecimentos?\b|experi[eê]ncia\b|"
+        r"carteira\b|sal[aá]rio\b|benef[ií]cios?\b)\b.*$",
+        place,
+        flags=re.IGNORECASE,
+    )
+    if trailing_requirement:
+        place = place[:trailing_requirement.start()].strip()
+
+    folded = _fold(place)
+    non_place_patterns = (
+        r"^(?:sob\s+regime|em\s+regime|regime\s+de\s+escala)\b",
+        r"^(?:(?:na|em)\s+)?produ[cç][aã]o\b",
+        r"^(?:na|no)\s+(?:atividade|fun[cç][aã]o|escala)\b",
+        r"^(?:escala|turno|hor[aá]rio)\b",
+        r"^(?:habilita[cç][aã]o|cnh|conhecimentos?)\b",
+    )
+    if any(re.search(pattern, folded) for pattern in non_place_patterns):
+        return None
+    return place or None
+
+
+def _explicit_workplace_evidence(lines: list[str]) -> list[str]:
+    """Extrai somente indícios nominais de local de trabalho.
+
+    Não usa "residir em" como local de trabalho. O nome extraído continua sendo
+    apenas evidência: a confirmação do município depende da validação IBGE.
+    Expressões de escala, produção e requisitos de habilitação são descartadas.
     """
     evidence: list[str] = []
     patterns = (
-        r"\b(?:disponibilidade\s+para\s+)?trabalhar\s+(?:em\s+)?([A-ZÀ-Ü][A-Za-zÀ-ÿ'’\-]*(?:\s+(?:(?:de|da|do|das|dos|e)\s+)?[A-ZÀ-Ü][A-Za-zÀ-ÿ'’\-]*){0,5})",
-        r"\b(?:cidade|localidade|local|munic[ií]pio)\s+de\s+trabalho\s*:\s*([^.;]+)",
+        # Mantém a inicial maiúscula do nome próprio como um filtro conservador.
+        # "em" é opcional porque a página também usa "trabalhar Lauro de Freitas".
+        r"(?i:\b(?:disponibilidade\s+para\s+)?trabalhar)\s+(?:(?i:em)\s+)?"
+        r"([A-ZÀ-Ü][A-Za-zÀ-ÿ'’\-]*(?:\s+(?:(?:de|da|do|das|dos|e)\s+)?"
+        r"[A-ZÀ-Ü][A-Za-zÀ-ÿ'’\-]*){0,5})",
+        r"(?i:\b(?:cidade|localidade|local|munic[ií]pio)\s+de\s+trabalho)\s*:\s*([^.;]+)",
     )
     for line in lines:
         folded = _fold(line)
         if "residir em" in folded or "residencia" in folded:
             continue
         for pattern in patterns:
-            match = re.search(pattern, line, flags=re.IGNORECASE)
+            match = re.search(pattern, line)
             if not match:
                 continue
-            place = re.sub(r"\s+", " ", match.group(1)).strip(" ,:-")
-            if place and len(place) <= 160:
+            place = _clean_workplace_candidate(match.group(1))
+            if place:
                 normalized = f"Trabalhar em {place}"
                 if _fold(normalized) not in {_fold(item) for item in evidence}:
                     evidence.append(normalized)
