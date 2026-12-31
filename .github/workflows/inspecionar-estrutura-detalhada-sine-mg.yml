@@ -1,0 +1,30 @@
+name: Inspecionar estrutura detalhada SINE-MG (somente metadados)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  detailed-metadata-structure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      DATABASE_URL: ""
+      NEON_DATABASE_URL: ""
+      PUBLISHING_ENABLED: "false"
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Instalar dependências isoladas
+        run: python -m pip install "httpx>=0.27,<1" "pytest>=8,<9"
+      - name: Confirmar isolamento
+        run: |
+          test -z "$DATABASE_URL"
+          test -z "$NEON_DATABASE_URL"
+          test "$PUBLISHING_ENABLED" = "false"
+      - name: Testes da inspeção estrutural
+        run: python -m pytest tests/test_inspecionar_estrutura_detalhada_sine_mg.py -q
+      - name: Mapear somente os formatos estruturais de models e exploration.report.model (um GET)
+        run: python scripts/inspecionar_estrutura_detalhada_sine_mg.py --target sine_mg_public_powerbi
